@@ -1,4 +1,4 @@
-import os, re, time, sqlite3, threading, random
+import os, re, io, json, time, sqlite3, threading, random
 import telebot
 from telebot import types as T
 
@@ -8,23 +8,109 @@ SHOP = "Kostromi store"
 bot = telebot.TeleBot(TOKEN)
 S = {}
 
-# --- БАЗА ДАННЫХ (Временная папка /tmp для Render) ---
-DB_PATH = "/tmp/shop.db"
-db = sqlite3.connect(DB_PATH, check_same_thread=False)
+# --- БАЗА ДАННЫХ: Postgres (если задан DATABASE_URL) или SQLite (локальный запуск) ---
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DB_PATH = os.getenv("DB_PATH", "/tmp/shop.db")
+PG = bool(DATABASE_URL)
 lock = threading.Lock()
-db.executescript("""
-CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, username TEXT, promo TEXT, ts INTEGER, ref_by INTEGER, ref_bonus INTEGER DEFAULT 0, ref_rewarded INTEGER DEFAULT 0, lang TEXT DEFAULT 'ru');
-CREATE TABLE IF NOT EXISTS agreements(user_id INTEGER PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS categories(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, name_en TEXT);
-CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY AUTOINCREMENT, cat_id INTEGER, name TEXT, name_en TEXT, price INTEGER, descr TEXT, descr_en TEXT, sizes TEXT, photo TEXT);
-CREATE TABLE IF NOT EXISTS cart(user_id INTEGER, product_id INTEGER, size TEXT, qty INTEGER, PRIMARY KEY(user_id, product_id, size));
-CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, items TEXT, total INTEGER, discount INTEGER, promo TEXT, name TEXT, phone TEXT, address TEXT, status TEXT, preorder INTEGER, ts INTEGER);
-CREATE TABLE IF NOT EXISTS promos(code TEXT PRIMARY KEY, percent INTEGER, uses INTEGER);
-CREATE TABLE IF NOT EXISTS news(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT, text_en TEXT, photo TEXT, ts INTEGER);
-CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
-CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, order_id INTEGER UNIQUE, rating INTEGER, text TEXT, name TEXT, status TEXT, reply TEXT, ts INTEGER, photo TEXT);
-CREATE TABLE IF NOT EXISTS apps(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, name TEXT, username TEXT, text TEXT, status TEXT, ts INTEGER);
-""")
+_conn = None
+
+if PG:
+    import psycopg2
+else:
+    psycopg2 = None
+
+# для "INSERT OR REPLACE" в Postgres: таблица -> (ключ, остальные колонки)
+_UPSERT = {"promos": ("code", ["percent", "uses"]),
+           "settings": ("key", ["value"]),
+           "blacklist": ("user_id", ["reason", "ts"])}
+
+def _tr(sql):
+    """Перевод SQLite-синтаксиса в Postgres."""
+    if not PG:
+        return sql
+    s = sql
+    if re.match(r"\s*(CREATE|ALTER)\b", s, re.I):
+        s = re.sub(r"INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT", "BIGSERIAL PRIMARY KEY", s, flags=re.I)
+        s = re.sub(r"\bINTEGER\b", "BIGINT", s, flags=re.I)   # Telegram ID не влезают в INT32
+        s = re.sub(r"ADD COLUMN (?!IF NOT EXISTS)", "ADD COLUMN IF NOT EXISTS ", s)
+        return s
+    s = s.replace("?", "%s")
+    s = re.sub(r"\bLIKE\b", "ILIKE", s)
+    if re.match(r"\s*INSERT OR IGNORE INTO", s, re.I):
+        s = re.sub(r"INSERT OR IGNORE INTO", "INSERT INTO", s, count=1, flags=re.I) + " ON CONFLICT DO NOTHING"
+    m = re.match(r"\s*INSERT OR REPLACE INTO (\w+)", s, re.I)
+    if m:
+        pk, cols = _UPSERT[m.group(1)]
+        s = re.sub(r"INSERT OR REPLACE INTO", "INSERT INTO", s, count=1, flags=re.I)
+        s += f" ON CONFLICT ({pk}) DO UPDATE SET " + ", ".join(f"{c}=EXCLUDED.{c}" for c in cols)
+    return s
+
+def _connect():
+    global _conn
+    if PG:
+        _conn = psycopg2.connect(DATABASE_URL, connect_timeout=15, keepalives=1,
+                                 keepalives_idle=30, keepalives_interval=10, keepalives_count=5)
+        _conn.autocommit = True
+    else:
+        _conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+
+def _exec(sql, a=()):
+    """Возвращает (rows, lastrowid, колонки). Параметры ВСЕГДА передаются отдельно от SQL."""
+    global _conn
+    with lock:
+        for attempt in (0, 1):
+            try:
+                if _conn is None or (PG and _conn.closed):
+                    _connect()
+                cur = _conn.cursor()
+                cur.execute(_tr(sql), tuple(a))
+                rows = cur.fetchall() if cur.description else []
+                cols = [d[0] for d in cur.description] if cur.description else []
+                last = cur.lastrowid if not PG else None
+                cur.close()
+                if not PG:
+                    _conn.commit()
+                return rows, last, cols
+            except Exception as e:
+                # Neon "засыпает" и рвёт соединение — переподключаемся и повторяем один раз
+                if PG and attempt == 0 and isinstance(e, (psycopg2.OperationalError, psycopg2.InterfaceError)):
+                    try: _conn.close()
+                    except Exception: pass
+                    _conn = None
+                    continue
+                if not PG:
+                    try: _conn.rollback()
+                    except Exception: pass
+                raise
+
+def q(sql, a=()):
+    return _exec(sql, a)[0]
+
+def qi(sql, a=()):
+    """INSERT и получение id новой строки."""
+    if PG:
+        rows, _, _ = _exec(sql.rstrip().rstrip(";") + " RETURNING id", a)
+        return rows[0][0]
+    return _exec(sql, a)[1]
+
+SCHEMA = [
+"CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, username TEXT, promo TEXT, ts INTEGER, ref_by INTEGER, ref_bonus INTEGER DEFAULT 0, ref_rewarded INTEGER DEFAULT 0, lang TEXT DEFAULT 'ru')",
+"CREATE TABLE IF NOT EXISTS agreements(user_id INTEGER PRIMARY KEY)",
+"CREATE TABLE IF NOT EXISTS categories(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, name_en TEXT)",
+"CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY AUTOINCREMENT, cat_id INTEGER, name TEXT, name_en TEXT, price INTEGER, descr TEXT, descr_en TEXT, sizes TEXT, photo TEXT)",
+"CREATE TABLE IF NOT EXISTS cart(user_id INTEGER, product_id INTEGER, size TEXT, qty INTEGER, PRIMARY KEY(user_id, product_id, size))",
+"CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, items TEXT, total INTEGER, discount INTEGER, promo TEXT, name TEXT, phone TEXT, address TEXT, status TEXT, preorder INTEGER, ts INTEGER)",
+"CREATE TABLE IF NOT EXISTS promos(code TEXT PRIMARY KEY, percent INTEGER, uses INTEGER)",
+"CREATE TABLE IF NOT EXISTS news(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT, text_en TEXT, photo TEXT, ts INTEGER)",
+"CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)",
+"CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, order_id INTEGER UNIQUE, rating INTEGER, text TEXT, name TEXT, status TEXT, reply TEXT, ts INTEGER, photo TEXT)",
+"CREATE TABLE IF NOT EXISTS apps(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, name TEXT, username TEXT, text TEXT, status TEXT, ts INTEGER)",
+"CREATE TABLE IF NOT EXISTS favorites(user_id INTEGER, product_id INTEGER, PRIMARY KEY(user_id, product_id))",
+"CREATE TABLE IF NOT EXISTS blacklist(user_id INTEGER PRIMARY KEY, reason TEXT, ts INTEGER)",
+]
+for _s in SCHEMA:
+    _exec(_s)
 
 # Добавляем колонки для чека оплаты (безопасно)
 for col, typ in [
@@ -35,19 +121,18 @@ for col, typ in [
     ("client_ok", "INTEGER DEFAULT 0"),
 ]:
     try:
-        db.execute(f"ALTER TABLE orders ADD COLUMN {col} {typ}")
+        _exec(f"ALTER TABLE orders ADD COLUMN {col} {typ}")
     except Exception:
         pass
 
-# Избранное + чёрный список
-db.execute("""CREATE TABLE IF NOT EXISTS favorites(
-    user_id INTEGER, product_id INTEGER,
-    PRIMARY KEY(user_id, product_id)
-)""")
-db.execute("""CREATE TABLE IF NOT EXISTS blacklist(
-    user_id INTEGER PRIMARY KEY, reason TEXT, ts INTEGER
-)""")
-db.commit()
+def dump_all():
+    """Бэкап всех таблиц в JSON (работает и для Postgres, и для SQLite)."""
+    out = {}
+    for t in ["users", "agreements", "categories", "products", "cart", "orders", "promos",
+              "news", "settings", "reviews", "apps", "favorites", "blacklist"]:
+        rows, _, cols = _exec(f"SELECT * FROM {t}")
+        out[t] = [dict(zip(cols, r)) for r in rows]
+    return out
 
 # Фоновый поток: напоминание о брошенной корзине
 def abandoned_cart_worker():
@@ -222,16 +307,7 @@ PRIVACY_EN = """🔒 <b>Privacy Policy and Data Protection</b>
 By using the bot, you consent to the processing of your data for the purposes stated above."""
 
 for k, v in {"terms_ru": TERMS_RU, "terms_en": TERMS_EN, "agreement_ru": AGREEMENT_RU, "agreement_en": AGREEMENT_EN, "privacy_ru": PRIVACY_RU, "privacy_en": PRIVACY_EN, "hiring": "1", "maintenance": "0"}.items():
-    db.execute("INSERT OR IGNORE INTO settings VALUES(?,?)", (k, v))
-db.commit()
-
-def q(sql, a=()):
-    with lock:
-        cur = db.execute(sql, a); rows = cur.fetchall(); db.commit(); return rows
-
-def qi(sql, a=()):
-    with lock:
-        cur = db.execute(sql, a); db.commit(); return cur.lastrowid
+    q("INSERT OR IGNORE INTO settings VALUES(?,?)", (k, v))
 
 def setting(k):
     r = q("SELECT value FROM settings WHERE key=?", (k,))
@@ -1347,8 +1423,9 @@ def cb(c):
         elif x == "bc": S[uid] = {"s": "bc"}; bot.send_message(chat, "Сообщение для рассылки:")
         elif x == "backup":
             try:
-                with open(DB_PATH, "rb") as f:
-                    bot.send_document(chat, f, caption=f"💾 Бэкап базы\n{time.strftime('%Y-%m-%d %H:%M')}")
+                buf = io.BytesIO(json.dumps(dump_all(), ensure_ascii=False, default=str, indent=1).encode("utf-8"))
+                buf.name = f"backup_{time.strftime('%Y%m%d_%H%M')}.json"
+                bot.send_document(chat, buf, caption=f"💾 Бэкап базы\n{time.strftime('%Y-%m-%d %H:%M')}")
                 toast = "Бэкап отправлен"
             except Exception as e:
                 toast = f"Ошибка: {e}"
