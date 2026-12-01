@@ -8,7 +8,7 @@ SHOP = "Kostromi store"
 bot = telebot.TeleBot(TOKEN)
 S = {}
 
-# --- БАЗА ДАННЫХ ---
+# --- БАЗА ДАННЫХ (Временная папка /tmp для Render) ---
 DB_PATH = "/tmp/shop.db"
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 lock = threading.Lock()
@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS apps(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id IN
 """)
 REF_MAX, REF_FRIEND, REF_OWNER = 2000, 5, 10
 
+# Словарь переводов
 LANG = {
     'ru': {
         'welcome': "👋 Добро пожаловать в <b>{shop}</b>!\n\nПеред началом работы, пожалуйста, ознакомьтесь с нашими правилами.",
@@ -365,9 +366,13 @@ def handle_menu_clicks(c):
     elif action == "menu_prof":
         bot.delete_message(chat, c.message.message_id)
         lang = get_lang(uid)
-        u = q("SELECT name,promo FROM users WHERE id=?", (uid,))
+        u = q("SELECT name,promo,ref_bonus FROM users WHERE id=?", (uid,))
         orders = q("SELECT id,total,status,preorder FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 5", (uid,))
-        text = f"👤 <b>{'Профиль' if lang=='ru' else 'Profile'}</b>\n{'Имя' if lang=='ru' else 'Name'}: {u[0][0]}\nID: <code>{uid}</code>\n" + (f"{'Промокод' if lang=='ru' else 'Promo'}: {u[0][1]}\n" if u[0][1] else "")
+        text = f"👤 <b>{'Профиль' if lang=='ru' else 'Profile'}</b>\n"
+        text += f"{'Имя' if lang=='ru' else 'Name'}: {u[0][0]}\n"
+        text += f"ID: <code>{uid}</code>\n"
+        if u[0][1]: text += f"{'Промокод' if lang=='ru' else 'Promo'}: {u[0][1]}\n"
+        if u[0][2]: text += f"Бонусов: {u[0][2]}\n"
         text += f"\n📦 <b>{'Заказы' if lang=='ru' else 'Orders'}:</b>\n" + ("\n".join(f"#{i} — {'под заказ' if p else str(tt) + ' ₽'} — {get_stat(uid, s)}" for i, tt, s, p in orders) or ("пока нет" if lang=='ru' else "none"))
         bot.send_message(chat, text, parse_mode="HTML", reply_markup=ikb([[(tr(uid, 'back_btn'), "menu_back")]]))
     elif action == "menu_news":
@@ -544,7 +549,7 @@ def any_msg(m):
     if uid in S: return handle_state(m, S[uid])
     bot.send_message(m.chat.id, "Выбери действие в меню 👇" if get_lang(uid)=='ru' else "Choose an action in the menu 👇", reply_markup=ikb([[(tr(uid, 'back_btn'), "menu_back")]]))
 
-@bot.callback_query_handler(func=lambda c: True)
+@bot.callback_query_handler(func=lambda c: not c.data.startswith("menu_") and not c.data.startswith("onboard_") and not c.data.startswith("set_lang_"))
 def cb(c):
     d = c.data.split(":"); a = d[0]; uid = c.from_user.id; chat = c.message.chat.id; toast = None
     lang = get_lang(uid)
