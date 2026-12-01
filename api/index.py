@@ -1450,6 +1450,19 @@ def cb(c):
     try: bot.answer_callback_query(c.id, toast)
     except Exception: pass
 
+def _keepalive_server():
+    """Мини-сервер: Render (Web Service) требует открытый порт, иначе убивает процесс."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+        def do_HEAD(self):
+            self.send_response(200); self.end_headers()
+        def log_message(self, *a): pass
+    HTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), H).serve_forever()
+
+threading.Thread(target=_keepalive_server, daemon=True).start()
+
 if __name__ == "__main__":
-    print(f"{SHOP}: бот запущен (Polling Mode)")
+    print(f"{SHOP}: бот запущен (Polling Mode)", flush=True)
     bot.infinity_polling(skip_pending=True)
