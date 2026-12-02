@@ -1,0 +1,1869 @@
+import os, re, time, sqlite3, threading, random, html, traceback, io, csv
+import telebot
+from telebot import types as T
+
+TOKEN = os.getenv("BOT_TOKEN")
+ADMINS = [int(x) for x in os.getenv("ADMIN_IDS", "0").split(",") if x.strip().isdigit()]
+SHOP = "Kostromi store"
+bot = telebot.TeleBot(TOKEN, threaded=True, num_threads=8)  # было 2 потока -> бот "зависал"
+S = {}
+PENDING_REF = {}
+CHECKOUT_LOCK = threading.Lock()
+
+# --- БАЗА ДАННЫХ (Временная папка /tmp для Render) ---
+DB_PATH = os.getenv("DB_PATH", "/tmp/shop.db")  # на Render /tmp стирается при каждом рестарте! Укажи путь на Persistent Disk
+db = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=10)
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("PRAGMA busy_timeout=5000")
+lock = threading.Lock()
+db.executescript("""
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, username TEXT, promo TEXT, ts INTEGER, ref_by INTEGER, ref_bonus INTEGER DEFAULT 0, ref_rewarded INTEGER DEFAULT 0, lang TEXT DEFAULT 'ru');
+CREATE TABLE IF NOT EXISTS agreements(user_id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS categories(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, name_en TEXT);
+CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY AUTOINCREMENT, cat_id INTEGER, name TEXT, name_en TEXT, price INTEGER, descr TEXT, descr_en TEXT, sizes TEXT, photo TEXT);
+CREATE TABLE IF NOT EXISTS cart(user_id INTEGER, product_id INTEGER, size TEXT, qty INTEGER, PRIMARY KEY(user_id, product_id, size));
+CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, items TEXT, total INTEGER, discount INTEGER, promo TEXT, name TEXT, phone TEXT, address TEXT, status TEXT, preorder INTEGER, ts INTEGER);
+CREATE TABLE IF NOT EXISTS promos(code TEXT PRIMARY KEY, percent INTEGER, uses INTEGER);
+CREATE TABLE IF NOT EXISTS news(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT, text_en TEXT, photo TEXT, ts INTEGER);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, order_id INTEGER UNIQUE, rating INTEGER, text TEXT, name TEXT, status TEXT, reply TEXT, ts INTEGER, photo TEXT);
+CREATE TABLE IF NOT EXISTS apps(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, name TEXT, username TEXT, text TEXT, status TEXT, ts INTEGER);
+""")
+
+# Добавляем колонки для чека оплаты (безопасно)
+for col, typ in [
+    ("payment_proof", "TEXT"),
+    ("proof_type", "TEXT"),
+    ("manager_price", "INTEGER"),
+    ("track", "TEXT"),
+    ("client_ok", "INTEGER DEFAULT 0"),
+]:
+    try:
+        db.execute(f"ALTER TABLE orders ADD COLUMN {col} {typ}")
+    except Exception:
+        pass
+
+try:
+    db.execute("ALTER TABLE cart ADD COLUMN ts INTEGER")
+except Exception:
+    pass
+
+db.execute("CREATE TABLE IF NOT EXISTS stock(product_id INTEGER, size TEXT, qty INTEGER, PRIMARY KEY(product_id,size))")
+db.execute("CREATE TABLE IF NOT EXISTS order_items(order_id INTEGER, product_id INTEGER, size TEXT, qty INTEGER)")
+
+# Избранное + чёрный список
+db.execute("""CREATE TABLE IF NOT EXISTS favorites(
+    user_id INTEGER, product_id INTEGER,
+    PRIMARY KEY(user_id, product_id)
+)""")
+db.execute("""CREATE TABLE IF NOT EXISTS blacklist(
+    user_id INTEGER PRIMARY KEY, reason TEXT, ts INTEGER
+)""")
+db.commit()
+
+try:
+    db.execute("ALTER TABLE blacklist ADD COLUMN until INTEGER")
+    db.commit()
+except Exception:
+    pass
+
+# Фоновый поток: напоминание о брошенной корзине
+def abandoned_cart_worker():
+    while True:
+        try:
+            time.sleep(3600)
+            now = int(time.time())
+            rows = q("SELECT DISTINCT user_id FROM cart WHERE ts IS NOT NULL AND ts < ? AND ts > ?", (now - 6 * 3600, now - 72 * 3600))
+            for (uid,) in rows:
+                key = f"cart_remind_{uid}"
+                last = setting(key)
+                if last and now - int(last) < 24 * 3600:
+                    continue
+                lang = get_lang(uid)
+                try:
+                    bot.send_message(uid,
+                        "🛒 Вы забыли товары в корзине.\nЗагляните, пока они на месте 💛" if lang == 'ru' else
+                        "🛒 You left items in your cart.\nCome back while they're still available 💛",
+                        reply_markup=ikb([[("🛒 Корзина" if lang=='ru' else "🛒 Cart", "menu_cart")]]))
+                except Exception:
+                    pass
+                q("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, str(now)))
+        except Exception:
+            traceback.print_exc()
+            time.sleep(60)
+
+threading.Thread(target=abandoned_cart_worker, daemon=True).start()
+
+# Напоминание менеджерам о старых заказах
+def overdue_orders_worker():
+    while True:
+        try:
+            time.sleep(3 * 3600)
+            old = int(time.time()) - 3 * 3600
+            rows = q("SELECT id, name, ts FROM orders WHERE status='new' AND ts < ?", (old,))
+            if rows:
+                text = "⏰ Заказы без ответа > 3ч:\n" + "\n".join(f"#{i} — {esc(n)}" for i, n, _ in rows[:15])
+                notify_admins(text)
+        except Exception:
+            time.sleep(60)
+
+threading.Thread(target=overdue_orders_worker, daemon=True).start()
+
+REF_MAX, REF_FRIEND, REF_OWNER = 2000, 5, 10
+
+# Словарь переводов
+LANG = {
+    'ru': {
+        'welcome': "👋 Добро пожаловать в <b>{shop}</b>!\n\nПеред началом работы, пожалуйста, ознакомьтесь с нашими правилами.",
+        'terms_btn': "📄 Условия и правила", 'accept_btn': "✅ Я согласен",
+        'main_menu': ("🏠 <b>{shop}</b>\n━━━━━━━━━━━━━━\n"
+                      "🛍 <b>Каталог</b> — готовая одежда\n"
+                      "🧵 <b>Под заказ</b> — найдём вещь по фото\n"
+                      "🛒 <b>Корзина</b> — ваши покупки\n"
+                      "🎁 <b>Друзья и скидки</b> — бонусы за приглашения\n"
+                      "⭐ <b>Отзывы</b> · 📰 <b>Новости</b>\n"
+                      "🆘 <b>Поддержка</b> — ответим на вопросы\n"
+                      "━━━━━━━━━━━━━━\nВыберите раздел кнопками внизу 👇"),
+        'cat_btn': "🛍 Каталог", 'cart_btn': "🛒 Корзина", 'pre_btn': "🧵 Под заказ", 'prof_btn': "👤 Профиль",
+        'rev_btn': "⭐ Отзывы", 'news_btn': "📰 Новости", 'ref_btn': "🎁 Друзья и скидки", 'job_btn': "💼 Стать менеджером",
+        'terms_doc_btn': "📜 Документы", 'sup_btn': "🆘 Поддержка", 'adm_btn': "⚙️ Админ-панель", 'back_btn': "🔙 В меню",
+        'fav_btn': "❤️ Избранное", 'search_btn': "🔍 Поиск",
+        'maint_text': "🛠 <b>Ведутся технические работы.</b>\n\nБот временно недоступен. Пожалуйста, зайдите позже.",
+        'choose_lang': "🌐 Please select your language / Пожалуйста, выберите язык:",
+        'need_menu': "Выбери раздел кнопками внизу 👇"
+    },
+    'en': {
+        'welcome': "👋 Welcome to <b>{shop}</b>!\n\nBefore you start, please read our rules.",
+        'terms_btn': "📄 Terms & Conditions", 'accept_btn': "✅ I agree",
+        'main_menu': ("🏠 <b>{shop}</b>\n━━━━━━━━━━━━━━\n"
+                      "🛍 <b>Catalog</b> — ready-made clothes\n"
+                      "🧵 <b>Custom Order</b> — we'll find an item by photo\n"
+                      "🛒 <b>Cart</b> — your purchases\n"
+                      "🎁 <b>Friends & Discounts</b> — invite bonuses\n"
+                      "⭐ <b>Reviews</b> · 📰 <b>News</b>\n"
+                      "🆘 <b>Support</b> — we'll answer your questions\n"
+                      "━━━━━━━━━━━━━━\nChoose a section with the buttons below 👇"),
+        'cat_btn': "🛍 Catalog", 'cart_btn': "🛒 Cart", 'pre_btn': "🧵 Custom Order", 'prof_btn': "👤 Profile",
+        'rev_btn': "⭐ Reviews", 'news_btn': "📰 News", 'ref_btn': "🎁 Friends & Discounts", 'job_btn': "💼 Become a Manager",
+        'terms_doc_btn': "📜 Documents", 'sup_btn': "🆘 Support", 'adm_btn': "⚙️ Admin Panel", 'back_btn': "🔙 Menu",
+        'fav_btn': "❤️ Favorites", 'search_btn': "🔍 Search",
+        'maint_text': "🛠 <b>Under Maintenance.</b>\n\nBot is temporarily unavailable. Please try again later.",
+        'choose_lang': "🌐 Please select your language / Пожалуйста, выберите язык:",
+        'need_menu': "Choose a section with the buttons below 👇"
+    }
+}
+
+# --- ЮРИДИЧЕСКИЕ ТЕКСТЫ (152-ФЗ и GDPR) ---
+TERMS_RU = """📦 <b>Условия заказа и доставки</b>
+
+1. Оформляя заказ в боте, вы соглашаетесь с настоящими условиями.
+2. Товар резервируется только после подтверждения менеджером и полной оплаты.
+3. Сроки, стоимость и способ доставки согласовываются индивидуально с менеджером.
+4. Возврат и обмен — в соответствии с Законом РФ «О защите прав потребителей».
+5. Магазин не несёт ответственности за задержки службы доставки."""
+TERMS_EN = """📦 <b>Terms of Order and Delivery</b>
+
+1. By placing an order in the bot, you agree to these terms.
+2. The item is reserved only after manager confirmation and full payment.
+3. Delivery times, cost and method are agreed individually with the manager.
+4. Returns and exchanges are carried out in accordance with Consumer Protection Law.
+5. The store is not responsible for delays of the delivery service."""
+
+AGREEMENT_RU = """📄 <b>Пользовательское соглашение</b>
+
+1. Бот принадлежит магазину Kostromi store.
+2. Используя бота, вы подтверждаете, что вам исполнилось 18 лет и вы ознакомились с условиями и политикой конфиденциальности.
+3. Запрещается использовать бота для спама, мошенничества, нарушения законодательства или прав других лиц.
+4. Магазин вправе изменять условия, публикуя новую версию в боте. Продолжение использования означает согласие с изменениями.
+5. Все споры решаются путём переговоров, а при невозможности — в соответствии с законодательством РФ."""
+AGREEMENT_EN = """📄 <b>User Agreement</b>
+
+1. The bot belongs to Kostromi store.
+2. By using the bot, you confirm that you are 18+ and familiar with the terms and privacy policy.
+3. It is prohibited to use the bot for spam, fraud, or violation of the law or rights of others.
+4. The store may change the terms by publishing a new version in the bot. Continued use means acceptance.
+5. Disputes are resolved through negotiations, or according to applicable law."""
+
+PRIVACY_RU = """🔒 <b>Политика конфиденциальности и защита данных</b>
+
+<b>1. Какие данные мы собираем:</b>
+- Ваш Telegram ID, имя и username.
+- Номер телефона и адрес доставки (только при оформлении заказа).
+- Текст ваших обращений в поддержку и отзывов.
+
+<b>2. Зачем мы их собираем:</b>
+- Для оформления, оплаты и доставки заказов.
+- Для связи с вами по вопросам заказа.
+- Для улучшения качества обслуживания.
+
+<b>3. Кому мы передаем данные:</b>
+- Строго для доставки (курьерским службам/Почте России).
+- Мы НЕ продаем, НЕ передаем и НЕ сливаем ваши данные третьим лицам в маркетинговых целях.
+
+<b>4. Как мы защищаем данные от слива:</b>
+- Доступ к базе данных есть только у администраторов магазина.
+- Все соединения с ботом защищены протоколом HTTPS (SSL/TLS).
+- Мы не храним данные банковских карт.
+- В случае утечки мы обязуемся уведомить вас в течение 24 часов.
+
+<b>5. Ваши права:</b>
+- Вы можете запросить удаление ваших данных, написав в поддержку.
+- Вы можете отозвать согласие на обработку в любой момент.
+
+Пользуясь ботом, вы даете согласие на обработку ваших данных в указанных целях."""
+PRIVACY_EN = """🔒 <b>Privacy Policy and Data Protection</b>
+
+<b>1. What data we collect:</b>
+- Your Telegram ID, name, and username.
+- Phone number and delivery address (only when placing an order).
+- The text of your support requests and reviews.
+
+<b>2. Why we collect it:</b>
+- To process, pay for, and deliver orders.
+- To contact you regarding your order.
+- To improve the quality of service.
+
+<b>3. Who we share data with:</b>
+- Strictly for delivery (courier services/Post).
+- We do NOT sell, share, or leak your data to third parties for marketing purposes.
+
+<b>4. How we protect data from leaks:</b>
+- Only store administrators have access to the database.
+- All connections to the bot are secured with HTTPS (SSL/TLS).
+- We do not store bank card data.
+- In case of a leak, we are obliged to notify you within 24 hours.
+
+<b>5. Your rights:</b>
+- You can request the deletion of your data by contacting support.
+- You can withdraw consent to processing at any time.
+
+By using the bot, you consent to the processing of your data for the purposes stated above."""
+
+for k, v in {"terms_ru": TERMS_RU, "terms_en": TERMS_EN, "agreement_ru": AGREEMENT_RU, "agreement_en": AGREEMENT_EN, "privacy_ru": PRIVACY_RU, "privacy_en": PRIVACY_EN, "hiring": "1", "maintenance": "0"}.items():
+    db.execute("INSERT OR IGNORE INTO settings VALUES(?,?)", (k, v))
+db.commit()
+
+def q(sql, a=()):
+    with lock:
+        cur = db.execute(sql, a); rows = cur.fetchall(); db.commit(); return rows
+
+def qi(sql, a=()):
+    with lock:
+        cur = db.execute(sql, a); db.commit(); return cur.lastrowid
+
+def setting(k):
+    r = q("SELECT value FROM settings WHERE key=?", (k,))
+    return r[0][0] if r else ""
+
+def get_lang(uid):
+    r = q("SELECT lang FROM users WHERE id=?", (uid,))
+    return (r[0][0] or 'ru') if r else 'ru'
+
+def tr(uid, key, **kwargs):
+    lang = get_lang(uid)
+    text = LANG.get(lang, LANG['ru']).get(key, key)
+    return text.format(shop=SHOP, **kwargs)
+
+STAT = {"new": "🆕 Новый", "conf": "✅ Подтверждён", "paid": "💳 Оплачен", "ship": "🚚 Отправлен", "done": "📦 Выполнен", "cancel": "❌ Отменён"}
+STAT_EN = {"new": "🆕 New", "conf": "✅ Confirmed", "paid": "💳 Paid", "ship": "🚚 Shipped", "done": "📦 Completed", "cancel": "❌ Cancelled"}
+
+def get_stat(uid, code):
+    lang = get_lang(uid)
+    return (STAT if lang == 'ru' else STAT_EN).get(code, code)
+
+# ====================== КАПЧА ======================
+def make_captcha():
+    a = random.randint(12, 37)
+    b = random.randint(8, 29)
+    op = random.choice(["+", "*", "-"])
+    if op == "+":
+        ans = a + b
+        qtext = f"{a} + {b}"
+    elif op == "*":
+        ans = a * b
+        qtext = f"{a} × {b}"
+    else:
+        if a < b:
+            a, b = b, a
+        ans = a - b
+        qtext = f"{a} − {b}"
+    return qtext, ans
+
+def send_captcha(chat, uid):
+    qtext, ans = make_captcha()
+    S[uid] = {"s": "captcha", "ans": ans, "tries": 0}
+    lang = get_lang(uid)
+    text = (f"🛡 <b>Проверка</b>\n\nСколько будет: <b>{qtext}</b> ?\n\nНапишите только число."
+            if lang == 'ru' else
+            f"🛡 <b>Verification</b>\n\nWhat is: <b>{qtext}</b> ?\n\nWrite only the number.")
+    bot.send_message(chat, text, parse_mode="HTML")
+
+def ikb(rows):
+    kb = T.InlineKeyboardMarkup()
+    for row in rows:
+        kb.row(*[T.InlineKeyboardButton(t, callback_data=d) for t, d in row])
+    return kb
+
+def txt(m): return (m.text or m.caption or "").strip()
+
+def esc(x): return html.escape(str(x if x is not None else ""), quote=False)
+
+def isnum(x): return x.isascii() and x.isdigit()
+
+def sz_label(sz): return "" if sz == "-" else f" ({esc(sz)})"
+
+ACTIVE_BAN_SQL = "SELECT user_id FROM blacklist WHERE until IS NULL OR until > CAST(strftime('%s','now') AS INTEGER)"
+FLOOD = {}   # uid -> список времён последних действий
+DURATIONS = [("1 час", 3600), ("1 день", 86400), ("7 дней", 7 * 86400), ("30 дней", 30 * 86400), ("Навсегда", 0)]
+
+def is_banned(uid):
+    """Возвращает (reason, until) если бан действует; истёкший бан снимается автоматически."""
+    r = q("SELECT reason, until FROM blacklist WHERE user_id=?", (uid,))
+    if not r: return None
+    if r[0][1] and r[0][1] <= time.time():
+        q("DELETE FROM blacklist WHERE user_id=?", (uid,))
+        return None
+    return r[0]
+
+def ban_text(uid, r):
+    ru = get_lang(uid) == 'ru'
+    reason, until = r
+    when = time.strftime("%d.%m.%Y %H:%M", time.localtime(until)) if until else None
+    if ru:
+        t_ = "🚫 <b>Доступ к боту ограничен</b>\n" + (f"До: {when}\n" if when else "Срок: бессрочно\n")
+        if reason: t_ += f"Причина: {esc(reason)}\n"
+        t_ += "\nЕсли это ошибка — можно подать обжалование."
+    else:
+        t_ = "🚫 <b>Your access is restricted</b>\n" + (f"Until: {when}\n" if when else "Duration: permanent\n")
+        if reason: t_ += f"Reason: {esc(reason)}\n"
+        t_ += "\nIf this is a mistake, you can appeal."
+    return t_
+
+def send_ban_notice(chat, uid, r):
+    ru = get_lang(uid) == 'ru'
+    bot.send_message(chat, ban_text(uid, r), parse_mode="HTML",
+                     reply_markup=ikb([[("📩 Обжаловать" if ru else "📩 Appeal", "appeal")]]))
+
+def apply_ban(target, secs, reason):
+    now = int(time.time())
+    q("INSERT OR REPLACE INTO blacklist(user_id, reason, ts, until) VALUES(?,?,?,?)",
+      (target, reason or "", now, now + secs if secs else None))
+    S.pop(target, None)
+    r = is_banned(target)
+    if r:
+        try: send_ban_notice(target, target, r)
+        except Exception: pass
+
+def dur_label(secs):
+    for n_, v_ in DURATIONS:
+        if v_ == secs: return n_
+    return f"{secs // 3600} ч."
+
+def flood_hit(uid, limit=20, window=10):
+    """True, если пользователь шлёт слишком много действий (>limit за window секунд)."""
+    now = time.time()
+    lst = [t_ for t_ in FLOOD.get(uid, []) if now - t_ < window]
+    lst.append(now); FLOOD[uid] = lst
+    return len(lst) > limit
+
+def auto_ban_flood(uid, name=""):
+    apply_ban(uid, 3600, "Флуд (авто-бан)")
+    notify_admins(f"🤖 Авто-бан на 1 час за флуд: {esc(name)} (id <code>{uid}</code>)", ikb([[("✅ Разбанить", f"unban:{uid}")]]))
+
+def guard_cb(fn):
+    """Любая ошибка в обработчике кнопки -> пользователь получает ответ, а не вечную крутилку."""
+    def w(c):
+        uid = c.from_user.id
+        try:
+            if uid not in ADMINS:
+                if setting("maintenance") == "1":
+                    bot.answer_callback_query(c.id, "🛠 Технические работы", show_alert=True); return
+                if is_banned(uid) and c.data != "appeal":
+                    bot.answer_callback_query(c.id, "🚫 Доступ ограничен", show_alert=True); return
+                if flood_hit(uid):
+                    auto_ban_flood(uid, c.from_user.first_name)
+                    bot.answer_callback_query(c.id, "🚫"); return
+            fn(c)
+        except Exception:
+            traceback.print_exc()
+            try: bot.answer_callback_query(c.id, "⚠️ Ошибка, попробуйте ещё раз")
+            except Exception: pass
+    w.__name__ = fn.__name__
+    return w
+
+def guard_msg(fn):
+    def w(m):
+        try: fn(m)
+        except Exception:
+            traceback.print_exc()
+            try: bot.send_message(m.chat.id, "⚠️ Что-то пошло не так, попробуйте ещё раз.")
+            except Exception: pass
+    w.__name__ = fn.__name__
+    return w
+
+def reg(m):
+    u = m.from_user
+    q("INSERT OR IGNORE INTO users(id,name,username,ts) VALUES(?,?,?,?)", (u.id, u.first_name, u.username, int(time.time())))
+    q("UPDATE users SET name=?, username=? WHERE id=?", (u.first_name, u.username, u.id))
+
+_BU = []
+def bot_username():
+    if not _BU: _BU.append(bot.get_me().username)
+    return _BU[0]
+
+def dele(chat, mid):
+    try: bot.delete_message(chat, mid)
+    except Exception: pass
+
+def swap(c, text, kb=None, parse_mode="HTML"):
+    try: bot.edit_message_text(text, c.message.chat.id, c.message.message_id, reply_markup=kb, parse_mode=parse_mode)
+    except Exception as e:
+        if "not modified" in str(e): return
+        dele(c.message.chat.id, c.message.message_id)
+        bot.send_message(c.message.chat.id, text, reply_markup=kb, parse_mode=parse_mode)
+
+def safe_send(uid, text):
+    try: bot.send_message(uid, text, parse_mode="HTML")
+    except Exception: pass
+
+def notify_admins(text, kb=None, photo=None):
+    for a in ADMINS:
+        try:
+            if photo: bot.send_photo(a, photo, caption=text[:1000], reply_markup=kb, parse_mode="HTML")
+            else: bot.send_message(a, text, reply_markup=kb, parse_mode="HTML")
+        except Exception: pass
+
+def broadcast(m, lang):
+    n = 0
+    for (uid,) in q("SELECT id FROM users WHERE lang=? AND id NOT IN (" + ACTIVE_BAN_SQL + ")", (lang,)):
+        try: bot.copy_message(uid, m.chat.id, m.message_id); n += 1
+        except Exception: pass
+        time.sleep(0.05)
+    return n
+
+def stock_of(pid, size):
+    """None = без лимита, число = остаток (0 = нет в наличии)."""
+    r = q("SELECT qty FROM stock WHERE product_id=? AND size=?", (pid, size))
+    return r[0][0] if r else None
+
+def restore_stock(oid):
+    for pid, size, qty in q("SELECT product_id,size,qty FROM order_items WHERE order_id=?", (oid,)):
+        q("UPDATE stock SET qty=qty+? WHERE product_id=? AND size=?", (qty, pid, size))
+    q("DELETE FROM order_items WHERE order_id=?", (oid,))
+
+def notify_fav_bg(pid, kind, old=None, new=None):
+    """Уведомить тех, у кого товар в избранном: 'stock' — снова в наличии, 'price' — подешевел."""
+    def job():
+        p = q("SELECT name,name_en FROM products WHERE id=?", (pid,))
+        if not p: return
+        for (uid,) in q("SELECT user_id FROM favorites WHERE product_id=? AND user_id NOT IN (" + ACTIVE_BAN_SQL + ")", (pid,)):
+            ru = get_lang(uid) == 'ru'
+            name = esc(p[0][0] if ru else (p[0][1] or p[0][0]))
+            if kind == "stock":
+                text = f"🔔 <b>{name}</b> снова в наличии!" if ru else f"🔔 <b>{name}</b> is back in stock!"
+            else:
+                text = f"💸 <b>{name}</b> подешевел: <s>{old} ₽</s> → <b>{new} ₽</b>" if ru else f"💸 <b>{name}</b> price drop: <s>{old} ₽</s> → <b>{new} ₽</b>"
+            try: bot.send_message(uid, text, parse_mode="HTML", reply_markup=ikb([[("🛍 Открыть" if ru else "🛍 Open", f"prod:{pid}")]]))
+            except Exception: pass
+            time.sleep(0.05)
+    threading.Thread(target=job, daemon=True).start()
+
+def _safe_cell(v):
+    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@"): return "'" + v
+    return v
+
+def export_orders_file():
+    head = ["№", "Дата", "Статус", "Тип", "Клиент", "Username", "Состав", "Итого ₽", "Скидка ₽", "Промо", "Цена менеджера ₽", "Трек"]
+    rows = q("""SELECT o.id,o.ts,o.status,o.preorder,o.name,u.username,o.items,o.total,o.discount,o.promo,o.manager_price,o.track
+                FROM orders o LEFT JOIN users u ON u.id=o.user_id ORDER BY o.id DESC""")
+    data = []
+    for i, ts, st_, pre, nm, un, items, tot, dis, pr, mp, tr_ in rows:
+        data.append([i, time.strftime("%d.%m.%Y %H:%M", time.localtime(ts)) if ts else "", STAT.get(st_, st_),
+                     "Под заказ" if pre else "Каталог", _safe_cell(nm), f"@{un}" if un else "", _safe_cell(items),
+                     tot, dis, _safe_cell(pr or ""), mp or "", _safe_cell(tr_ or "")])
+    stamp = time.strftime("%Y%m%d_%H%M")
+    try:
+        import openpyxl
+        wb = openpyxl.Workbook(); ws = wb.active; ws.title = "Заказы"
+        ws.append(head)
+        for r in data: ws.append(r)
+        for col, w in zip("ABCDEFGHIJKL", [6, 17, 16, 11, 18, 16, 50, 10, 10, 18, 16, 20]): ws.column_dimensions[col].width = w
+        ws.freeze_panes = "A2"
+        bio = io.BytesIO(); wb.save(bio); bio.seek(0); bio.name = f"orders_{stamp}.xlsx"
+        return bio
+    except ImportError:   # нет openpyxl -> CSV, который Excel тоже открывает
+        sio = io.StringIO(); w = csv.writer(sio, delimiter=";"); w.writerow(head); w.writerows(data)
+        bio = io.BytesIO(sio.getvalue().encode("utf-8-sig")); bio.name = f"orders_{stamp}.csv"
+        return bio
+
+def stats_text():
+    now = int(time.time()); day = 86400
+    u = q("SELECT COUNT(*) FROM users")[0][0]
+    u_new = q("SELECT COUNT(*) FROM users WHERE ts>?", (now - 7 * day,))[0][0]
+    o = q("SELECT COUNT(*), COALESCE(SUM(total),0) FROM orders WHERE preorder=0 AND status!='cancel'")[0]
+    o30 = q("SELECT COUNT(*), COALESCE(SUM(total),0) FROM orders WHERE preorder=0 AND status!='cancel' AND ts>?", (now - 30 * day,))[0]
+    n_new = q("SELECT COUNT(*) FROM orders WHERE status='new'")[0][0]
+    avg = o[1] // o[0] if o[0] else 0
+    rows = q("SELECT date(ts,'unixepoch','localtime'), COUNT(*), COALESCE(SUM(total),0) FROM orders WHERE preorder=0 AND status!='cancel' AND ts>? GROUP BY 1", (now - 15 * day,))
+    by = {d_: (c_, s_) for d_, c_, s_ in rows}
+    mx = max([v[1] for v in by.values()] or [1]) or 1
+    lines = []
+    for i in range(13, -1, -1):
+        t_ = now - i * day
+        key = time.strftime("%Y-%m-%d", time.localtime(t_))
+        c_, s_ = by.get(key, (0, 0))
+        lines.append(f"{time.strftime('%d.%m', time.localtime(t_))} {'█' * int(round(s_ / mx * 10)) or '·':<10} {s_}₽")
+    top = q("""SELECT p.name, SUM(oi.qty) FROM order_items oi JOIN products p ON p.id=oi.product_id
+               GROUP BY p.id ORDER BY 2 DESC LIMIT 5""")
+    text = (f"📊 <b>Статистика</b>\n👥 Пользователей: {u} (+{u_new} за 7 дн.)\n"
+            f"📦 Заказов: {o[0]} на {o[1]} ₽ (средний чек {avg} ₽)\n"
+            f"📅 За 30 дней: {o30[0]} на {o30[1]} ₽\n🆕 Новых без ответа: {n_new}\n\n"
+            f"<b>Выручка за 14 дней</b>\n<code>" + "\n".join(lines) + "</code>")
+    if top:
+        text += "\n\n🏆 <b>Топ товаров</b>\n" + "\n".join(f"{i}. {esc(n)} — {c} шт." for i, (n, c) in enumerate(top, 1))
+    return text
+
+def backup_worker():
+    """Раз в сутки присылает админам копию базы."""
+    while True:
+        time.sleep(24 * 3600)
+        try:
+            path = DB_PATH + ".bak"
+            with lock:
+                dst = sqlite3.connect(path); db.backup(dst); dst.close()
+            for a_ in ADMINS:
+                try:
+                    with open(path, "rb") as f:
+                        bot.send_document(a_, f, caption=f"💾 Автобэкап {time.strftime('%Y-%m-%d %H:%M')}")
+                except Exception: pass
+        except Exception:
+            traceback.print_exc()
+
+threading.Thread(target=backup_worker, daemon=True).start()
+
+def broadcast_bg(m, admin_chat):
+    def job():
+        n = broadcast(m, 'ru') + broadcast(m, 'en')
+        safe_send(admin_chat, f"✅ Рассылка завершена: {n} чел.")
+    threading.Thread(target=job, daemon=True).start()
+
+def send_cats(chat, uid):
+    lang = get_lang(uid)
+    cats = q("SELECT id, name, name_en FROM categories")
+    if not cats:
+        return bot.send_message(chat, "Каталог пуст 🙈" if lang == 'ru' else "Catalog is empty 🙈", reply_markup=ikb([[(tr(uid, 'back_btn'), "menu_back")]]))
+    rows = []
+    for i, n_ru, n_en in cats:
+        name = n_ru if lang == 'ru' else (n_en or n_ru)
+        rows.append([(name, f"cat:{i}")])
+    rows.append([(tr(uid, 'back_btn'), "menu_back")])
+    bot.send_message(chat, "🛍 <b>Каталог</b>\nВыбери категорию:" if lang == 'ru' else "🛍 <b>Catalog</b>\nChoose category:", parse_mode="HTML", reply_markup=ikb(rows))
+
+def cart_data(uid):
+    rows = q("SELECT c.product_id,c.size,c.qty,p.name,p.name_en,p.price,c.rowid FROM cart c JOIN products p ON p.id=c.product_id WHERE c.user_id=?", (uid,))
+    sub = sum(r[2] * r[5] for r in rows)
+    u = q("SELECT promo,ref_by,ref_bonus FROM users WHERE id=?", (uid,))
+    code, ref_by, bonus = u[0] if u else (None, None, 0)
+    bonus = bonus or 0
+    pct, label, kind = 0, None, None
+    if code:
+        p = q("SELECT percent,uses FROM promos WHERE code=?", (code,))
+        if p and p[0][1] != 0: pct, label, kind = p[0][0], f"Промокод {code}", "promo"
+    if rows and sub <= REF_MAX:
+        rp = 0
+        if bonus > 0: rp, rl, rk = REF_OWNER, "Бонус за друга", "owner"
+        elif ref_by and not q("SELECT 1 FROM orders WHERE user_id=? AND preorder=0 AND status!='cancel'", (uid,)):
+            rp, rl, rk = REF_FRIEND, "Скидка по приглашению", "friend"
+        if rp > pct: pct, label, kind = rp, rl, rk
+    disc = sub * pct // 100
+    return dict(rows=rows, sub=sub, pct=pct, disc=disc, total=sub - disc, code=code if kind == "promo" else None, label=label, kind=kind)
+
+def cart_view(uid):
+    lang = get_lang(uid)
+    d = cart_data(uid)
+    if not d["rows"]:
+        return "🛒 Корзина пуста" if lang == 'ru' else "🛒 Cart is empty", ikb([[(tr(uid, 'cat_btn'), "menu_cat")], [(tr(uid, 'back_btn'), "menu_back")]])
+
+    lines = []
+    for _, s, qty, n_ru, n_en, pr, _rid in d["rows"]:
+        name = esc(n_ru if lang == 'ru' else (n_en or n_ru))
+        lines.append(f"• {name}{sz_label(s)} ×{qty} = {qty * pr} ₽")
+
+    text = ("🛒 <b>Твоя корзина:</b>\n\n" if lang == 'ru' else "🛒 <b>Your Cart:</b>\n\n") + "\n".join(lines) + f"\n\n{'Сумма' if lang == 'ru' else 'Subtotal'}: {d['sub']} ₽"
+    if d["disc"]: text += f"\n{d['label']} (-{d['pct']}%): -{d['disc']} ₽"
+    text += f"\n💰 <b>{'Итого' if lang == 'ru' else 'Total'}: {d['total']} ₽</b>"
+
+    rows = []
+    for pid, s, qty, n_ru, n_en, pr, rid in d["rows"]:
+        name = n_ru if lang == 'ru' else (n_en or n_ru)
+        label = f"{name[:14]}{'' if s == '-' else ' ' + s[:8]} ×{qty}"
+        rows.append([("➖", f"q:{rid}:-1"), (label, "noop"), ("➕", f"q:{rid}:1"), ("❌", f"q:{rid}:0")])
+
+    rows.append([("🎟 Промокод" if lang == 'ru' else "🎟 Promo", "promo"), ("🗑 Очистить" if lang == 'ru' else "🗑 Clear", "clear")])
+    rows.append([("✅ Оформить заказ" if lang == 'ru' else "✅ Checkout", "checkout")])
+    rows.append([(tr(uid, 'back_btn'), "menu_back")])
+    return text, ikb(rows)
+
+def order_card(oid):
+    row = q("""SELECT id,user_id,items,total,discount,promo,name,phone,address,status,preorder,
+                      payment_proof,proof_type,manager_price,track,client_ok
+               FROM orders WHERE id=?""", (oid,))
+    if not row:
+        return "Заказ не найден", None
+    (oid, uid, items, total, disc, promo, name, phone, addr, st, pre,
+     proof, ptype, mprice, track, client_ok) = row[0]
+    u = q("SELECT username FROM users WHERE id=?", (uid,))
+    un = f"@{u[0][0]}" if u and u[0][0] else "—"
+    lang = get_lang(uid)
+    head = f"{'🧵 ПОД ЗАКАЗ' if pre else '🆕 ЗАКАЗ'} #{oid} — {STAT[st]}"
+    text = f"{head}\n👤 {esc(name)} ({esc(un)}, id {uid})\n\n{esc(items)}"
+    if not pre:
+        text += f"\n\nСкидка: {disc} ₽ ({esc(promo) or '—'})\n💰 Итого: {total} ₽"
+    if mprice:
+        text += f"\n💵 Цена от менеджера: <b>{mprice} ₽</b>"
+        if client_ok == 1:
+            text += " ✅ клиент согласился"
+        elif client_ok == -1:
+            text += " ❌ клиент отказался"
+    if track:
+        text += f"\n🚚 Трек: <code>{esc(track)}</code>"
+    if proof:
+        text += "\n\n📎 Чек об оплате прикреплён"
+    kb_rows = [
+        [("✅ Подтвердить", f"st:{oid}:conf"), ("💳 Оплачен", f"st:{oid}:paid")],
+        [("🚚 Отправлен", f"st:{oid}:ship"), ("📦 Выполнен", f"st:{oid}:done")],
+        [("❌ Отменить", f"st:{oid}:cancel"), ("💬 Написать", f"reply:{uid}")]
+    ]
+    kb_rows.append([("💵 Цена", f"set_price:{oid}"), ("💳 Реквизиты", f"send_req:{oid}"), ("🚚 Трек", f"set_track:{oid}")])
+    if proof:
+        kb_rows.append([("📎 Посмотреть чек", f"view_proof:{oid}")])
+    kb_rows.append([("🚫 В ЧС", f"ban:{uid}")])
+    return text, ikb(kb_rows)
+
+def finish_checkout(uid, chat, name):
+    with CHECKOUT_LOCK:
+        return _finish_checkout(uid, chat, name)
+
+def _finish_checkout(uid, chat, name):
+    lang = get_lang(uid)
+    d = cart_data(uid)
+    if not d["rows"]: return bot.send_message(chat, "Корзина пуста" if lang == 'ru' else "Cart empty", reply_markup=ikb([[(tr(uid, 'back_btn'), "menu_back")]]))
+    for pid_, s_, qty_, n_ru_, n_en_, pr_, _r in d["rows"]:
+        lim = stock_of(pid_, s_)
+        if lim is not None and qty_ > lim:
+            return bot.send_message(chat, (f"⚠️ «{n_ru_}»{'' if s_ == '-' else ' (' + s_ + ')'}: в наличии только {lim} шт. Измените корзину." if lang=='ru'
+                                           else f"⚠️ \"{n_en_ or n_ru_}\": only {lim} left. Please edit your cart."),
+                                    reply_markup=ikb([[("🛒 Корзина" if lang=='ru' else "🛒 Cart", "menu_cart")]]))
+    items = "\n".join(f"• {n_ru if lang=='ru' else (n_en or n_ru)}{'' if s == '-' else ' (' + s + ')'} ×{qty} = {qty * pr} ₽" for _, s, qty, n_ru, n_en, pr, _rid in d["rows"])
+    oid = qi("INSERT INTO orders(user_id,items,total,discount,promo,name,phone,address,status,preorder,ts) VALUES(?,?,?,?,?,?,'—','—','new',0,?)", (uid, items, d["total"], d["disc"], d["label"], name, int(time.time())))
+    for pid_, s_, qty_, n_ru_, n_en_, pr_, _r in d["rows"]:
+        q("INSERT INTO order_items VALUES(?,?,?,?)", (oid, pid_, s_, qty_))
+        if stock_of(pid_, s_) is not None:
+            q("UPDATE stock SET qty=MAX(qty-?,0) WHERE product_id=? AND size=?", (qty_, pid_, s_))
+            if stock_of(pid_, s_) == 0:
+                notify_admins(f"📦 Закончился: {esc(n_ru_)}{sz_label(s_)}")
+    if d["kind"] == "promo": q("UPDATE promos SET uses=uses-1 WHERE code=? AND uses>0", (d["code"],))
+    elif d["kind"] == "owner": q("UPDATE users SET ref_bonus=ref_bonus-1 WHERE id=? AND ref_bonus>0", (uid,))
+    q("DELETE FROM cart WHERE user_id=?", (uid,))
+    q("UPDATE users SET promo=NULL WHERE id=?", (uid,))
+    bot.send_message(chat, f"✅ Заказ #{oid} оформлен!" if lang == 'ru' else f"✅ Order #{oid} placed!", reply_markup=ikb([[(tr(uid, 'back_btn'), "menu_back")]]))
+    t, kb = order_card(oid); notify_admins(t, kb)
+
+# ====================== ГЛАВНОЕ МЕНЮ (кнопки внизу) ======================
+def main_kb(uid):
+    kb = T.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    B = lambda k: T.KeyboardButton(tr(uid, k))
+    kb.row(B('cat_btn'), B('cart_btn'))
+    kb.row(B('pre_btn'), B('prof_btn'))
+    kb.row(B('fav_btn'), B('search_btn'))
+    kb.row(B('rev_btn'), B('news_btn'))
+    kb.row(B('ref_btn'), B('job_btn'))
+    kb.row(B('terms_doc_btn'), B('sup_btn'))
+    if uid in ADMINS: kb.row(B('adm_btn'))
+    return kb
+
+def show_main_menu(chat, uid):
+    bot.send_message(chat, tr(uid, 'main_menu'), reply_markup=main_kb(uid), parse_mode="HTML")
+
+# ====================== РАЗДЕЛЫ ======================
+def back_kb(uid): return ikb([[(tr(uid, 'back_btn'), "menu_back")]])
+
+def open_cat(chat, uid): send_cats(chat, uid)
+
+def open_cart(chat, uid):
+    tx, kb = cart_view(uid)
+    bot.send_message(chat, tx, reply_markup=kb, parse_mode="HTML")
+
+def open_pre(chat, uid):
+    lang = get_lang(uid)
+    S[uid] = {"s": "pre_photo"}
+    if lang == 'ru':
+        text = ("🧵 <b>Заказ под заказ</b>\n━━━━━━━━━━━━━━\n"
+                "1️⃣ Отправьте фото товара\n2️⃣ Напишите название\n"
+                "3️⃣ Укажите размер (желательно рост и вес)\n4️⃣ Укажите бюджет в ₽\n"
+                "5️⃣ Подтвердите заявку\n6️⃣ С вами свяжутся\n━━━━━━━━━━━━━━\n"
+                "📸 <b>Шаг 1.</b> Отправьте фото товара\n\n/cancel — отмена")
+    else:
+        text = ("🧵 <b>Custom order</b>\n━━━━━━━━━━━━━━\n"
+                "1️⃣ Send a photo of the item\n2️⃣ Write the name\n"
+                "3️⃣ Your size (height and weight preferred)\n4️⃣ Your budget in ₽\n"
+                "5️⃣ Confirm the request\n6️⃣ We will contact you\n━━━━━━━━━━━━━━\n"
+                "📸 <b>Step 1.</b> Send a photo of the item\n\n/cancel — cancel")
+    bot.send_message(chat, text, parse_mode="HTML", reply_markup=back_kb(uid))
+
+def open_prof(chat, uid):
+    lang = get_lang(uid)
+    u = q("SELECT name,promo,ref_bonus FROM users WHERE id=?", (uid,))
+    orders = q("SELECT id,total,status,preorder,payment_proof,items FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,))
+    text = f"👤 <b>{'Профиль' if lang=='ru' else 'Profile'}</b>\n"
+    text += f"{'Имя' if lang=='ru' else 'Name'}: {esc(u[0][0])}\n"
+    text += f"ID: <code>{uid}</code>\n"
+    if u[0][1]: text += f"{'Промокод' if lang=='ru' else 'Promo'}: {esc(u[0][1])}\n"
+    if u[0][2]: text += f"{'Бонусов' if lang=='ru' else 'Bonuses'}: {u[0][2]}\n"
+    text += f"\n📦 <b>{'Заказы' if lang=='ru' else 'Orders'}:</b>\n"
+    if not orders:
+        text += "пока нет" if lang=='ru' else "none"
+        bot.send_message(chat, text, parse_mode="HTML", reply_markup=back_kb(uid))
+        return
+    lines = []
+    kb_rows = []
+    for i, tt, s, p, proof, items in orders:
+        status = get_stat(uid, s)
+        line = f"#{i} — {'под заказ' if p else str(tt) + ' ₽'} — {status}"
+        if proof: line += " 📎"
+        lines.append(line)
+        row_btns = []
+        if s in ("conf", "paid") and not proof:
+            row_btns.append((f"📎 Чек #{i}", f"send_proof:{i}"))
+        if s in ("done", "ship") and not p:
+            row_btns.append((f"🔄 Повторить #{i}", f"reorder:{i}"))
+        row_btns.append((f"💬 По заказу #{i}", f"ask_order:{i}"))
+        if row_btns:
+            kb_rows.append(row_btns)
+    text += "\n".join(lines)
+    kb_rows.append([(tr(uid, 'back_btn'), "menu_back")])
+    bot.send_message(chat, text, parse_mode="HTML", reply_markup=ikb(kb_rows))
+
+def open_news(chat, uid):
+    lang = get_lang(uid)
+    news = q("SELECT text, text_en, photo FROM news ORDER BY id DESC LIMIT 5")
+    if not news:
+        bot.send_message(chat, "Новостей пока нет" if lang=='ru' else "No news yet", reply_markup=back_kb(uid))
+    else:
+        for tx_ru, tx_en, ph in reversed(news):
+            tx = tx_ru if lang == 'ru' else (tx_en or tx_ru)
+            if ph: bot.send_photo(chat, ph, caption=tx[:1000])
+            else: bot.send_message(chat, tx)
+        bot.send_message(chat, "Конец" if lang=='ru' else "End", reply_markup=back_kb(uid))
+
+def open_docs(chat, uid):
+    lang = get_lang(uid)
+    bot.send_message(chat, "📜 Документы:" if lang=='ru' else "📜 Documents:", reply_markup=ikb([
+        [("📦 Условия" if lang=='ru' else "📦 Terms", "doc:terms")],
+        [("📄 Соглашение" if lang=='ru' else "📄 Agreement", "doc:agreement")],
+        [("🔒 Политика" if lang=='ru' else "🔒 Privacy", "doc:privacy")],
+        [(tr(uid, 'back_btn'), "menu_back")]
+    ]))
+
+def open_ref(chat, uid):
+    lang = get_lang(uid)
+    n = q("SELECT COUNT(*) FROM users WHERE ref_by=?", (uid,))[0][0]
+    b = q("SELECT COALESCE(ref_bonus,0) FROM users WHERE id=?", (uid,))[0][0]
+    text = f"🎁 Ссылка:\nhttps://t.me/{bot_username()}?start=ref_{uid}\n\nДруг: {REF_FRIEND}%, Ты: {REF_OWNER}% (до {REF_MAX} ₽)\nПриглашено: {n}\nБонусов: {b}" if lang=='ru' else f"🎁 Link:\nhttps://t.me/{bot_username()}?start=ref_{uid}\n\nFriend: {REF_FRIEND}%, You: {REF_OWNER}% (up to {REF_MAX} ₽)\nInvited: {n}\nBonuses: {b}"
+    bot.send_message(chat, text, reply_markup=back_kb(uid))
+
+def open_sup(chat, uid):
+    S[uid] = {"s": "sup"}
+    lang = get_lang(uid)
+    bot.send_message(chat,
+        "🆘 <b>Поддержка</b>\n\nНапишите ваш вопрос — менеджер ответит в ближайшее время.\n\n/cancel — отмена" if lang=='ru' else
+        "🆘 <b>Support</b>\n\nWrite your question — manager will reply soon.\n\n/cancel — cancel",
+        parse_mode="HTML", reply_markup=back_kb(uid))
+
+def open_fav(chat, uid):
+    lang = get_lang(uid)
+    rows = q("""SELECT p.id, p.name, p.name_en, p.price, p.photo
+                FROM favorites f JOIN products p ON p.id = f.product_id
+                WHERE f.user_id=?""", (uid,))
+    if not rows:
+        bot.send_message(chat, "❤️ Избранное пусто" if lang=='ru' else "❤️ Favorites empty", reply_markup=back_kb(uid))
+        return
+    bot.send_message(chat, "❤️ <b>Избранное</b>" if lang=='ru' else "❤️ <b>Favorites</b>", parse_mode="HTML")
+    for pid, n_ru, n_en, price, ph in rows:
+        name = n_ru if lang=='ru' else (n_en or n_ru)
+        text = f"<b>{esc(name)}</b>\n💰 {price} ₽"
+        kb = ikb([[("🛒 Открыть", f"prod:{pid}"), ("💔 Убрать", f"unfav:{pid}:l")]])
+        if ph:
+            bot.send_photo(chat, ph, caption=text, parse_mode="HTML", reply_markup=kb)
+        else:
+            bot.send_message(chat, text, parse_mode="HTML", reply_markup=kb)
+    bot.send_message(chat, "—", reply_markup=back_kb(uid))
+
+def open_search(chat, uid):
+    S[uid] = {"s": "search"}
+    lang = get_lang(uid)
+    bot.send_message(chat, "🔍 Напишите название товара (или часть):\n\n/cancel — отмена" if lang=='ru' else "🔍 Write product name (or part of it):\n\n/cancel — cancel", reply_markup=back_kb(uid))
+
+def open_adm(chat, uid):
+    if uid in ADMINS: admin_menu(chat)
+
+def show_reviews(chat, uid):
+    lang = get_lang(uid)
+    cnt, avg = q("SELECT COUNT(*), AVG(rating) FROM reviews WHERE status='show'")[0]
+    revs = q("SELECT rating,text,name,reply,photo FROM reviews WHERE status='show' ORDER BY id DESC LIMIT 5")
+    head = f"⭐ <b>Отзывы {SHOP}</b>\n" if lang=='ru' else f"⭐ <b>Reviews {SHOP}</b>\n"
+    head += (f"Средняя: {avg:.1f}/5 ({cnt})" if cnt else "Пусто.") if lang=='ru' else (f"Average: {avg:.1f}/5 ({cnt})" if cnt else "Empty.")
+    bot.send_message(chat, head, parse_mode="HTML")
+    for r, tx, n, rep_, ph in reversed(revs):
+        text = f"{'⭐' * r} {n}\n{tx}" + (f"\n\n💬 {rep_}" if rep_ else "")
+        if ph: bot.send_photo(chat, ph, caption=text[:1000])
+        else: bot.send_message(chat, text)
+    pend = q("SELECT id FROM orders WHERE user_id=? AND status='done' AND id NOT IN (SELECT order_id FROM reviews)", (uid,))
+    if pend: bot.send_message(chat, "У тебя есть заказ без отзыва 👇" if lang=='ru' else "You have an order without a review 👇", reply_markup=ikb([[("✍️ Оставить отзыв" if lang=='ru' else "✍️ Leave a review", f"rvs:{pend[0][0]}")], [(tr(uid, 'back_btn'), "menu_back")]]))
+    else: bot.send_message(chat, "Оставить отзыв можно после получения заказа." if lang=='ru' else "You can leave a review after receiving the order.", reply_markup=back_kb(uid))
+
+def job_start(chat, uid):
+    lang = get_lang(uid)
+    if setting("hiring") != "1": return bot.send_message(chat, "💼 Набор закрыт." if lang=='ru' else "💼 Recruitment closed.", reply_markup=back_kb(uid))
+    if q("SELECT 1 FROM apps WHERE user_id=? AND status='new'", (uid,)): return bot.send_message(chat, "Заявка на рассмотрении ⏳" if lang=='ru' else "Application under review ⏳", reply_markup=back_kb(uid))
+    S[uid] = {"s": "job"}
+    bot.send_message(chat, "💼 <b>Заявка на менеджера</b>\n\nПочему мы должны принять именно тебя? (одним сообщением). /cancel — отмена" if lang=='ru' else "💼 <b>Manager Application</b>\n\nWhy should we hire you? (one message). /cancel — cancel", parse_mode="HTML", reply_markup=back_kb(uid))
+
+# Привязка кнопок: и нижних (текст), и инлайн (callback)
+ACTIONS = {
+    'cat': open_cat, 'cart': open_cart, 'pre': open_pre, 'prof': open_prof,
+    'rev': show_reviews, 'news': open_news, 'ref': open_ref, 'job': job_start,
+    'terms': open_docs, 'sup': open_sup, 'adm': open_adm,
+    'fav': open_fav, 'search': open_search,
+}
+BTN_KEYS = {'cat_btn': 'cat', 'cart_btn': 'cart', 'pre_btn': 'pre', 'prof_btn': 'prof', 'rev_btn': 'rev',
+            'news_btn': 'news', 'ref_btn': 'ref', 'job_btn': 'job', 'terms_doc_btn': 'terms', 'sup_btn': 'sup', 'adm_btn': 'adm',
+            'fav_btn': 'fav', 'search_btn': 'search'}
+
+def norm(s):
+    return re.sub(r'^[^\w]+', '', s or '').strip().lower().replace('\ufe0f', '')
+
+MENU_MAP = {}
+for _lg in LANG.values():
+    for _k, _a in BTN_KEYS.items():
+        MENU_MAP[norm(_lg[_k])] = _a
+# запасные названия (старые кнопки)
+MENU_MAP.update({norm("Каталог одежды"): 'cat', norm("Условия и правила"): 'terms', norm("Terms & Conditions"): 'terms'})
+
+def admin_kb():
+    hire = "🟢 Набор открыт" if setting("hiring") == "1" else "🔴 Набор закрыт"
+    maint = "🛠 Вкл. Техработы" if setting("maintenance") == "1" else "🛠 Выкл. Техработы"
+    return ikb([
+        [("📦 Заказы", "adm:orders"), ("📊 Статистика", "adm:stats")],
+        [("👥 Пользователи", "adm:users"), ("💼 Заявки", "adm:apps")],
+        [("➕ Категория", "adm:addcat"), ("➕ Товар", "adm:addprod")],
+        [("🗑 Товар", "adm:delprod"), ("🗑 Категория", "adm:delcat")],
+        [("➕ Промокод", "adm:addpromo"), ("🎟 Промокоды", "adm:promos")],
+        [("📰 Новость", "adm:news"), ("📢 Рассылка", "adm:bc")],
+        [("⭐ Отзывы", "adm:reviews")],
+        [(hire, "adm:hiring")], [(maint, "adm:maint")],
+        [("📦 Остатки", "adm:stock"), ("✏️ Цена", "adm:price")],
+        [("📥 Экспорт заказов", "adm:export"), ("🎁 Приветств. промо", "adm:welcome")],
+        [("🚫 Бан-лист", "adm:banlist"), ("➕ Бан по ID", "adm:banid")],
+        [("📜 Тексты", "adm:txts"), ("💾 Бэкап БД", "adm:backup")],
+        [("🔙 В меню", "menu_back")]
+    ])
+
+def admin_menu(chat): bot.send_message(chat, "⚙️ <b>Админ-панель</b>", parse_mode="HTML", reply_markup=admin_kb())
+
+def ask_lang(chat, uid):
+    bot.send_message(chat, tr(uid, 'choose_lang'), reply_markup=ikb([[("🇷🇺 Русский", "set_lang_ru"), ("🇬🇧 English", "set_lang_en")]]))
+
+@bot.message_handler(commands=["start"])
+@guard_msg
+def start(m):
+    uid = m.from_user.id
+    S.pop(uid, None)
+    if setting("maintenance") == "1" and uid not in ADMINS:
+        return bot.send_message(m.chat.id, tr(uid, 'maint_text'), parse_mode="HTML")
+
+    br = is_banned(uid)
+    if br and uid not in ADMINS:
+        return send_ban_notice(m.chat.id, uid, br)
+    p = (m.text or "").split()
+    if len(p) > 1 and p[1].startswith("ref_") and isnum(p[1][4:]):
+        PENDING_REF[uid] = int(p[1][4:])  # запоминаем реферала до согласия с правилами
+    if not q("SELECT 1 FROM agreements WHERE user_id=?", (uid,)):
+        return ask_lang(m.chat.id, uid)
+    reg(m)
+    show_main_menu(m.chat.id, uid)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("set_lang_"))
+@guard_cb
+def set_language(c):
+    uid, chat = c.from_user.id, c.message.chat.id
+    lang = c.data.split("_")[2]
+    q("INSERT OR IGNORE INTO users(id, lang) VALUES(?,?)", (uid, lang))
+    q("UPDATE users SET lang=? WHERE id=?", (lang, uid))
+    try: bot.answer_callback_query(c.id)
+    except Exception: pass
+    # После выбора языка — капча
+    dele(chat, c.message.message_id)
+    send_captcha(chat, uid)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("onboard_") or c.data.startswith("menu_"))
+@guard_cb
+def handle_menu_clicks(c):
+    uid, chat, action = c.from_user.id, c.message.chat.id, c.data
+    try: bot.answer_callback_query(c.id)
+    except Exception: pass
+
+    if action == "onboard_terms":
+        lang = get_lang(uid)
+        text = setting(f"terms_{lang}") + "\n\n" + setting(f"agreement_{lang}") + "\n\n" + setting(f"privacy_{lang}")
+        swap(c, text, ikb([[(tr(uid, 'back_btn'), "onboard_back")]]))
+    elif action == "onboard_back":
+        swap(c, tr(uid, 'welcome'), ikb([[("📄 Условия" if get_lang(uid)=='ru' else "📄 Terms", "onboard_terms")], [("✅ Согласен" if get_lang(uid)=='ru' else "✅ I agree", "onboard_accept")]]))
+    elif action == "onboard_accept":
+        q("INSERT OR IGNORE INTO agreements(user_id) VALUES(?)", (uid,))
+        reg(c)
+        rid = PENDING_REF.pop(uid, None)
+        if rid and rid != uid and q("SELECT 1 FROM users WHERE id=?", (rid,)) and not q("SELECT 1 FROM users WHERE id=? AND ref_by IS NOT NULL", (uid,)):
+            q("UPDATE users SET ref_by=? WHERE id=?", (rid, uid))
+            safe_send(rid, "🎁 Друг пришёл по ссылке!")
+        # Приветственный промокод (если есть)
+        welcome = setting("welcome_promo")
+        if welcome:
+            p = q("SELECT percent,uses FROM promos WHERE code=?", (welcome,))
+            if p and p[0][1] != 0:
+                q("UPDATE users SET promo=? WHERE id=?", (welcome, uid))
+                swap(c, f"✅ Вы согласились с правилами.\n\n🎁 Вам активирован промокод <b>{welcome}</b> (-{p[0][0]}%)" if get_lang(uid)=='ru' else f"✅ You agreed.\n\n🎁 Promo <b>{welcome}</b> (-{p[0][0]}%) activated", parse_mode="HTML")
+            else:
+                swap(c, "✅ Вы согласились с правилами." if get_lang(uid)=='ru' else "✅ You agreed to the rules.")
+        else:
+            swap(c, "✅ Вы согласились с правилами." if get_lang(uid)=='ru' else "✅ You agreed to the rules.")
+        show_main_menu(chat, uid)
+    elif action == "menu_back":
+        S.pop(uid, None)
+        dele(chat, c.message.message_id)
+        show_main_menu(chat, uid)
+    else:
+        key = action[5:]
+        fn = ACTIONS.get(key)
+        if fn:
+            if key == 'adm' and uid not in ADMINS: return
+            fn(chat, uid)
+            dele(chat, c.message.message_id)
+
+def handle_state(m, st):
+    uid, cid, t, s = m.from_user.id, m.chat.id, txt(m), st["s"]
+    photo = m.photo[-1].file_id if m.photo else None
+    doc = m.document.file_id if m.document else None
+    lang = get_lang(uid)
+    def done(msg):
+        S.pop(uid, None); bot.send_message(cid, msg, reply_markup=back_kb(uid))
+
+    # ---------- КАПЧА ----------
+    if s == "captcha":
+        if not isnum(t):
+            bot.send_message(cid, "Напишите только число 🔢" if lang == 'ru' else "Write only a number 🔢")
+            return
+        ans = int(t)
+        if ans == st["ans"]:
+            S.pop(uid, None)
+            # Капча пройдена → показываем условия
+            bot.send_message(cid, tr(uid, 'welcome'), reply_markup=ikb([
+                [("📄 Условия" if lang == 'ru' else "📄 Terms", "onboard_terms")],
+                [("✅ Согласен" if lang == 'ru' else "✅ I agree", "onboard_accept")]
+            ]), parse_mode="HTML")
+        else:
+            st["tries"] = st.get("tries", 0) + 1
+            if st["tries"] >= 4:
+                S.pop(uid, None)
+                bot.send_message(cid, "Слишком много попыток. Нажмите /start заново." if lang == 'ru' else "Too many attempts. Press /start again.")
+            else:
+                qtext, new_ans = make_captcha()
+                st["ans"] = new_ans
+                bot.send_message(cid, f"❌ Неверно. Попробуйте ещё раз.\n\nСколько будет: <b>{qtext}</b> ?" if lang == 'ru' else f"❌ Wrong. Try again.\n\nWhat is: <b>{qtext}</b> ?", parse_mode="HTML")
+        return
+
+    # ---------- ОТПРАВКА ЧЕКА ----------
+    elif s == "send_proof":
+        oid = st.get("oid")
+        if not oid:
+            return done("Ошибка" if lang == 'ru' else "Error")
+        file_id = None
+        ptype = None
+        if photo:
+            file_id = photo
+            ptype = "photo"
+        elif doc:
+            # Разрешаем PDF и обычные документы
+            file_id = doc
+            ptype = "document"
+        else:
+            bot.send_message(cid, "Пришлите <b>фото</b> или <b>PDF</b> чека." if lang == 'ru' else "Send a <b>photo</b> or <b>PDF</b> of the check.", parse_mode="HTML")
+            return
+        q("UPDATE orders SET payment_proof=?, proof_type=? WHERE id=? AND user_id=?", (file_id, ptype, oid, uid))
+        S.pop(uid, None)
+        bot.send_message(cid, f"✅ Чек по заказу #{oid} принят. Спасибо!" if lang == 'ru' else f"✅ Check for order #{oid} received. Thank you!", reply_markup=back_kb(uid))
+        # Уведомляем админов
+        notify_admins(f"📎 Клиент прислал чек по заказу #{oid}", ikb([[("📎 Посмотреть", f"view_proof:{oid}"), ("📦 Заказ", f"oc:{oid}")]]), photo if ptype == "photo" else None)
+        if ptype == "document":
+            for a in ADMINS:
+                try:
+                    bot.send_document(a, file_id, caption=f"📎 Чек по заказу #{oid}")
+                except Exception:
+                    pass
+        return
+
+    # ---------- ОБЖАЛОВАНИЕ БАНА ----------
+    elif s == "appeal":
+        key = f"appeal_{uid}"
+        last = setting(key)
+        if last and time.time() - int(last) < 24 * 3600:
+            S.pop(uid, None)
+            return bot.send_message(cid, "Вы уже подавали обжалование сегодня. Ответ придёт сюда." if lang == 'ru' else "You've already appealed today. We'll reply here.")
+        if len(t) < 5:
+            return bot.send_message(cid, "Опишите подробнее (минимум 5 символов)." if lang == 'ru' else "Please write at least 5 characters.")
+        q("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, str(int(time.time()))))
+        S.pop(uid, None)
+        u = m.from_user; br = is_banned(uid)
+        notify_admins(f"📩 <b>Обжалование бана</b>\n👤 {esc(u.first_name)} (@{esc(u.username) if u.username else '—'}, id <code>{uid}</code>)\n"
+                      f"Причина бана: {esc(br[0]) if br and br[0] else '—'}\n\n{esc(t[:2500])}",
+                      ikb([[("✅ Разбанить", f"unban:{uid}"), ("💬 Ответить", f"reply:{uid}")]]))
+        bot.send_message(cid, "✅ Обжалование отправлено. Мы ответим сюда." if lang == 'ru' else "✅ Appeal sent. We'll reply here.")
+        return
+
+    # ---------- ПОИСК ----------
+    elif s == "search":
+        if len(t) < 2:
+            return bot.send_message(cid, "Напишите хотя бы 2 буквы" if lang=='ru' else "Write at least 2 letters")
+        like = f"%{t}%"
+        rows = q("SELECT id, name, name_en, price FROM products WHERE name LIKE ? OR name_en LIKE ? LIMIT 15", (like, like))
+        S.pop(uid, None)
+        if not rows:
+            bot.send_message(cid, "Ничего не найдено 🙈" if lang=='ru' else "Nothing found 🙈", reply_markup=back_kb(uid))
+            return
+        kb_rows = []
+        for pid, n_ru, n_en, price in rows:
+            name = n_ru if lang=='ru' else (n_en or n_ru)
+            kb_rows.append([(f"{name} — {price} ₽", f"prod:{pid}")])
+        kb_rows.append([(tr(uid, 'back_btn'), "menu_back")])
+        bot.send_message(cid, f"🔍 Найдено: {len(rows)}" if lang=='ru' else f"🔍 Found: {len(rows)}", reply_markup=ikb(kb_rows))
+        return
+
+    # ---------- МЕНЕДЖЕР: ЦЕНА ----------
+    elif s == "set_price" and uid in ADMINS:
+        digits = re.sub(r'\D', '', t)
+        if not digits:
+            return bot.send_message(cid, "Напишите сумму цифрами, например 4500")
+        price = int(digits)
+        oid = st["oid"]
+        q("UPDATE orders SET manager_price=?, client_ok=0 WHERE id=?", (price, oid))
+        S.pop(uid, None)
+        bot.send_message(cid, f"✅ Цена {price} ₽ установлена для заказа #{oid}")
+        # Отправляем клиенту предложение
+        r = q("SELECT user_id FROM orders WHERE id=?", (oid,))
+        if r:
+            cu = r[0][0]
+            try:
+                bot.send_message(cu,
+                    f"💵 По заказу #{oid} менеджер предложил цену: <b>{price} ₽</b>\n\nСогласны?",
+                    parse_mode="HTML",
+                    reply_markup=ikb([
+                        [("✅ Согласен", f"price_ok:{oid}"), ("❌ Отказаться", f"price_no:{oid}")]
+                    ]))
+            except Exception:
+                pass
+        return
+
+    # ---------- РЕКВИЗИТЫ ----------
+    elif s == "send_req" and uid in ADMINS:
+        oid = st["oid"]
+        r = q("SELECT user_id FROM orders WHERE id=?", (oid,))
+        S.pop(uid, None)
+        if r:
+            cu = r[0][0]
+            try:
+                bot.send_message(cu, f"💳 <b>Реквизиты для оплаты заказа #{oid}</b>\n\n{esc(t)}\n\nПосле оплаты отправьте чек в Профиле.", parse_mode="HTML")
+                bot.send_message(cid, f"✅ Реквизиты отправлены клиенту по заказу #{oid}")
+            except Exception:
+                bot.send_message(cid, "Не удалось отправить")
+        return
+
+    # ---------- МЕНЕДЖЕР: ТРЕК ----------
+    elif s == "set_track" and uid in ADMINS:
+        track = t.strip()
+        if len(track) < 4:
+            return bot.send_message(cid, "Введите трек-номер")
+        oid = st["oid"]
+        q("UPDATE orders SET track=? WHERE id=?", (track, oid))
+        S.pop(uid, None)
+        bot.send_message(cid, f"✅ Трек {track} сохранён для заказа #{oid}")
+        r = q("SELECT user_id FROM orders WHERE id=?", (oid,))
+        if r:
+            cu = r[0][0]
+            safe_send(cu, f"🚚 По заказу #{oid} трек-номер:\n<code>{track}</code>")
+        return
+
+    if s == "promo":
+        code = t.upper()
+        p = q("SELECT percent,uses FROM promos WHERE code=?", (code,))
+        if not p or p[0][1] == 0: return done("❌ Промокод не найден" if lang=='ru' else "❌ Promo not found")
+        q("UPDATE users SET promo=? WHERE id=?", (code, uid))
+        bot.send_message(cid, f"✅ Промокод: -{p[0][0]}%" if lang=='ru' else f"✅ Promo: -{p[0][0]}%")
+        tx, kb = cart_view(uid); bot.send_message(cid, tx, reply_markup=kb, parse_mode="HTML")
+        S.pop(uid, None)
+
+    # ---------- ЗАКАЗ ПОД ЗАКАЗ: пошагово ----------
+    elif s == "pre_photo":
+        if photo:
+            st.update(s="pre_name", photo=photo)
+            bot.send_message(cid, "✅ Фото получено!\n\n✏️ <b>Шаг 2.</b> Напишите название товара" if lang=='ru' else "✅ Photo received!\n\n✏️ <b>Step 2.</b> Write the item name", parse_mode="HTML")
+        else:
+            bot.send_message(cid, "📸 Пожалуйста, отправьте <b>фото</b> товара." if lang=='ru' else "📸 Please send a <b>photo</b> of the item.", parse_mode="HTML")
+    elif s == "pre_name":
+        if len(t) < 2: return bot.send_message(cid, "Напишите название текстом ✏️" if lang=='ru' else "Please write the name ✏️")
+        st.update(s="pre_size", name=t)
+        bot.send_message(cid, "📏 <b>Шаг 3.</b> Укажите размер (желательно рост и вес)\n\nНапример: <i>M, рост 175, вес 70</i>" if lang=='ru' else "📏 <b>Step 3.</b> Your size (height and weight preferred)\n\nExample: <i>M, 175 cm, 70 kg</i>", parse_mode="HTML")
+    elif s == "pre_size":
+        if len(t) < 1: return bot.send_message(cid, "Укажите размер 📏" if lang=='ru' else "Please enter size 📏")
+        st.update(s="pre_budget", size=t)
+        bot.send_message(cid, "💰 <b>Шаг 4.</b> Укажите бюджет в рублях (₽)\n\nНапример: <i>5000</i>" if lang=='ru' else "💰 <b>Step 4.</b> Your budget in rubles (₽)\n\nExample: <i>5000</i>", parse_mode="HTML")
+    elif s == "pre_budget":
+        digits = re.sub(r'\D', '', t)
+        if not digits or len(digits) > 7: return bot.send_message(cid, "Напишите сумму цифрами, например 5000 💰" if lang=='ru' else "Write the amount in digits, e.g. 5000 💰")
+        budget = int(digits)
+        st.update(s="pre_ok", budget=budget)
+        if lang == 'ru':
+            text = f"📋 <b>Шаг 5. Проверьте заявку</b>\n━━━━━━━━━━━━━━\n🏷 Название: {st['name']}\n📏 Размер/рост/вес: {st['size']}\n💰 Бюджет: {budget} ₽\n━━━━━━━━━━━━━━\nВсё верно?"
+            kb = ikb([[("✅ Подтвердить", "pre_ok"), ("❌ Отмена", "pre_no")]])
+        else:
+            text = f"📋 <b>Step 5. Check your request</b>\n━━━━━━━━━━━━━━\n🏷 Name: {st['name']}\n📏 Size/height/weight: {st['size']}\n💰 Budget: {budget} ₽\n━━━━━━━━━━━━━━\nIs everything correct?"
+            kb = ikb([[("✅ Confirm", "pre_ok"), ("❌ Cancel", "pre_no")]])
+        if st.get("photo"): bot.send_photo(cid, st["photo"], caption=text, parse_mode="HTML", reply_markup=kb)
+        else: bot.send_message(cid, text, parse_mode="HTML", reply_markup=kb)
+    elif s == "pre_ok":
+        bot.send_message(cid, "Нажмите «Подтвердить» или «Отмена» 👆" if lang=='ru' else "Press Confirm or Cancel 👆")
+    # ------------------------------------------------
+    elif s == "sup":
+        u = m.from_user; un = f"@{u.username}" if u.username else "—"
+        order_ref = st.get("order_ref")
+        extra = f"\n📦 По заказу #{order_ref}" if order_ref else ""
+        notify_admins(
+            f"🆘 <b>Сообщение от клиента</b>\n👤 {esc(u.first_name)} ({esc(un)})\nID: <code>{uid}</code>{extra}\n\n{esc(t[:2500])}",
+            ikb([[("💬 Ответить", f"reply:{uid}")]]), photo
+        )
+        bot.send_message(cid, "✅ Сообщение отправлено менеджеру.\nОн ответит вам сюда же." if lang=='ru' else "✅ Sent to manager.", reply_markup=back_kb(uid))
+        S.pop(uid, None)
+    elif s == "job":
+        if len(t) < 10: return bot.send_message(cid, "Напиши подробнее 🙏" if lang=='ru' else "Write more details 🙏")
+        u = m.from_user; un = f"@{u.username}" if u.username else "—"
+        aid = qi("INSERT INTO apps(user_id,name,username,text,status,ts) VALUES(?,?,?,?,'new',?)", (uid, u.first_name, un, t, int(time.time())))
+        done("✅ Заявка отправлена!" if lang=='ru' else "✅ Application sent!")
+        notify_admins(f"💼 Заявка #{aid} от {esc(u.first_name)} ({esc(un)}, id {uid})\n\n{esc(t[:2500])}", ikb([[("✅ Принять", f"ap:{aid}:ok"), ("❌ Отклонить", f"ap:{aid}:no")]]))
+    elif s == "rv_text":
+        if q("SELECT 1 FROM reviews WHERE order_id=?", (st["order"],)): return done("Отзыв уже есть" if lang=='ru' else "Review already exists")
+        body = "" if t == "-" else t
+        rid = qi("INSERT INTO reviews(user_id,order_id,rating,text,name,status,reply,ts,photo) VALUES(?,?,?,?,?,'show','',?,?)", (uid, st["order"], st["rating"], body, m.from_user.first_name, int(time.time()), photo))
+        done("Спасибо за отзыв! 💛" if lang=='ru' else "Thanks for the review! 💛")
+        notify_admins(f"⭐ Отзыв #{rid}: {st['rating']}/5 от {esc(m.from_user.first_name)}\n{esc(body)}", ikb([[("👁 Скрыть", f"rvh:{rid}"), ("🗑", f"rvd:{rid}")], [("💬 Ответить", f"rvr:{rid}")]]), photo)
+    elif uid not in ADMINS: S.pop(uid, None)
+    elif s == "reply":
+        try:
+            # Менеджер отвечает клиенту
+            if photo:
+                bot.send_photo(st["to"], photo, caption=f"💬 <b>{SHOP}</b>:\n{esc(t)}", parse_mode="HTML")
+            else:
+                bot.send_message(st["to"], f"💬 <b>{SHOP}</b>:\n{esc(t)}", parse_mode="HTML",
+                    reply_markup=ikb([[("💬 Ответить", "menu_sup")]]))
+            done("✅ Ответ отправлен клиенту")
+        except Exception:
+            done("Не удалось отправить")
+    elif s == "ban_reason":
+        reason = "" if t.strip() == "-" else t.strip()[:300]
+        target, secs = st["target"], st["secs"]
+        if target in ADMINS: return done("Админа банить нельзя")
+        apply_ban(target, secs, reason)
+        done(f"🚫 {target} забанен: {dur_label(secs)}" + (f"\nПричина: {reason}" if reason else ""))
+    elif s == "ban_id":
+        if not t.lstrip("-").isdigit(): return bot.send_message(cid, "Пришлите числовой ID пользователя.")
+        S.pop(uid, None); ban_menu(cid, int(t))
+    elif s == "stk_set":
+        pid = st["pid"]
+        old = {k_: v_ for k_, v_ in q("SELECT size, qty FROM stock WHERE product_id=?", (pid,))}
+        new = {}
+        hint = "Формат: S:5, M:0, L:3 (для товара без размеров: -:5). Или «-» чтобы снять лимит."
+        if t.strip() != "-":
+            for part in re.split(r"[,\n;]+", t):
+                if not part.strip(): continue
+                if ":" not in part: return bot.send_message(cid, hint)
+                k_, v_ = part.rsplit(":", 1); k_, v_ = k_.strip(), v_.strip()
+                if not k_ or not isnum(v_): return bot.send_message(cid, hint)
+                new[k_] = int(v_)
+        q("DELETE FROM stock WHERE product_id=?", (pid,))
+        for k_, v_ in new.items(): q("INSERT INTO stock VALUES(?,?,?)", (pid, k_, v_))
+        done("✅ Остатки обновлены" if new else "✅ Лимит снят (без ограничений)")
+        if any(v_ > 0 and old.get(k_, 1) <= 0 for k_, v_ in new.items()):
+            notify_fav_bg(pid, "stock")
+    elif s == "price_set":
+        val = t.replace(" ", "")
+        if not isnum(val): return bot.send_message(cid, "Нужно число!")
+        pid, new_p = st["pid"], int(val)
+        r_ = q("SELECT price FROM products WHERE id=?", (pid,))
+        if not r_: return done("Товар не найден")
+        q("UPDATE products SET price=? WHERE id=?", (new_p, pid))
+        done(f"✅ Цена: {r_[0][0]} → {new_p} ₽" + (" (уведомляю тех, у кого товар в избранном)" if new_p < r_[0][0] else ""))
+        if new_p < r_[0][0]: notify_fav_bg(pid, "price", r_[0][0], new_p)
+    elif s == "welcome_set":
+        if t.strip() == "-":
+            q("INSERT OR REPLACE INTO settings VALUES('welcome_promo','')"); done("✅ Приветственный промокод отключён")
+        else:
+            code = t.upper().replace(" ", "")
+            if not q("SELECT 1 FROM promos WHERE code=?", (code,)):
+                return bot.send_message(cid, "Такого промокода нет. Сначала создайте его («➕ Промокод»), затем пришлите код. «-» — отключить.")
+            q("INSERT OR REPLACE INTO settings VALUES('welcome_promo',?)", (code,)); done(f"✅ Новым клиентам будет выдаваться {code}")
+    elif s == "addcat":
+        qi("INSERT INTO categories(name) VALUES(?)", (t,)); done("✅ Категория добавлена")
+    elif s == "p_name": st.update(s="p_price", name=t); bot.send_message(cid, "Цена (число, ₽):")
+    elif s == "p_price":
+        if not isnum(t): return bot.send_message(cid, "Нужно число!")
+        st.update(s="p_sizes", price=int(t)); bot.send_message(cid, "Размеры через запятую (S,M,L) или - :")
+    elif s == "p_sizes": st.update(s="p_descr", sizes=t.replace(" ", "")); bot.send_message(cid, "Описание:")
+    elif s == "p_descr": st.update(s="p_photo", descr=t); bot.send_message(cid, "Фото (или - ):")
+    elif s == "p_photo":
+        qi("INSERT INTO products(cat_id,name,price,descr,sizes,photo) VALUES(?,?,?,?,?,?)", (st["cat"], st["name"], st["price"], st["descr"], st["sizes"] or "-", photo))
+        done("✅ Товар добавлен")
+    elif s == "pr_code":
+        st.update(s="pr_pct", code=t.upper().replace(" ", "")); bot.send_message(cid, "Скидка % (1-90):")
+    elif s == "pr_pct":
+        if not isnum(t) or not 0 < int(t) <= 90: return bot.send_message(cid, "Число от 1 до 90")
+        st.update(s="pr_uses", pct=int(t)); bot.send_message(cid, "Кол-во использований (или - ):")
+    elif s == "pr_uses":
+        uses = -1 if t == "-" else (int(t) if isnum(t) else None)
+        if uses is None: return bot.send_message(cid, "Число или -")
+        q("INSERT OR REPLACE INTO promos VALUES(?,?,?)", (st["code"], st["pct"], uses))
+        done(f"✅ {st['code']} на {st['pct']}% создан")
+    elif s == "news":
+        qi("INSERT INTO news(text,photo,ts) VALUES(?,?,?)", (t, photo, int(time.time())))
+        broadcast_bg(m, cid); done("📢 Рассылка запущена, пришлю отчёт по окончании")
+    elif s == "txt":
+        q("INSERT OR REPLACE INTO settings VALUES(?,?)", (st["key"], t)); done("✅ Текст обновлён")
+    elif s == "bc":
+        broadcast_bg(m, cid); done("📢 Рассылка запущена, пришлю отчёт по окончании")
+    elif s == "rv_reply":
+        q("UPDATE reviews SET reply=? WHERE id=?", (t, st["rid"]))
+        r = q("SELECT user_id FROM reviews WHERE id=?", (st["rid"],))
+        done("✅ Ответ сохранён")
+        if r: safe_send(r[0][0], f"💬 Магазин ответил:\n{t}")
+
+@bot.message_handler(commands=["cancel"])
+@guard_msg
+def cancel(m):
+    uid = m.from_user.id
+    S.pop(uid, None)
+    br = is_banned(uid)
+    if br and uid not in ADMINS:
+        return send_ban_notice(m.chat.id, uid, br)
+    if q("SELECT 1 FROM agreements WHERE user_id=?", (uid,)):
+        show_main_menu(m.chat.id, uid)
+    else:
+        ask_lang(m.chat.id, uid)
+
+def ban_menu(chat, target):
+    rows = [[(n_, f"bn:{target}:{v_}")] for n_, v_ in DURATIONS]
+    bot.send_message(chat, f"🚫 На сколько забанить <code>{target}</code>?", parse_mode="HTML",
+                     reply_markup=ikb([[(n_, f"bn:{target}:{v_}") for n_, v_ in DURATIONS[:3]],
+                                       [(n_, f"bn:{target}:{v_}") for n_, v_ in DURATIONS[3:]],
+                                       [("✖️ Отмена", "bn_x")]]))
+
+@bot.message_handler(commands=["ban", "unban", "banlist"])
+@guard_msg
+def ban_cmds(m):
+    uid = m.from_user.id
+    if uid not in ADMINS: return
+    parts = (m.text or "").split(maxsplit=3)
+    cmd = parts[0].split("@")[0].lower()
+    if cmd == "/banlist":
+        return show_banlist(m.chat.id)
+    if len(parts) < 2 or not parts[1].lstrip("-").isdigit():
+        return bot.send_message(m.chat.id, "Использование:\n/ban ID [часы, 0 = навсегда] [причина]\n/unban ID\n/banlist\n\nПример: /ban 123456789 24 спам")
+    target = int(parts[1])
+    if cmd == "/unban":
+        q("DELETE FROM blacklist WHERE user_id=?", (target,))
+        safe_send(target, "✅ Доступ к боту восстановлен.")
+        return bot.send_message(m.chat.id, f"✅ {target} разбанен")
+    if target in ADMINS:
+        return bot.send_message(m.chat.id, "Админа банить нельзя")
+    if len(parts) == 2:
+        return ban_menu(m.chat.id, target)
+    hours = int(parts[2]) if isnum(parts[2]) else None
+    if hours is None:
+        return bot.send_message(m.chat.id, "Часы — число (0 = навсегда). Пример: /ban 123456789 24 спам")
+    reason = parts[3] if len(parts) > 3 else ""
+    apply_ban(target, hours * 3600, reason)
+    bot.send_message(m.chat.id, f"🚫 {target} забанен: {'навсегда' if not hours else str(hours) + ' ч.'}" + (f"\nПричина: {reason}" if reason else ""),
+                     reply_markup=ikb([[("✅ Разбанить", f"unban:{target}")]]))
+
+def show_banlist(chat):
+    rows = q("""SELECT b.user_id, b.reason, b.until, u.name, u.username FROM blacklist b LEFT JOIN users u ON u.id=b.user_id
+                ORDER BY b.ts DESC LIMIT 30""")
+    rows = [r for r in rows if is_banned(r[0])]
+    if not rows:
+        return bot.send_message(chat, "🚫 Бан-лист пуст.\n\nЗабанить по ID: /ban ID [часы] [причина]")
+    bot.send_message(chat, f"🚫 <b>Бан-лист</b> ({len(rows)}):", parse_mode="HTML")
+    for uid_, reason, until, name, un in rows:
+        when = time.strftime("%d.%m.%Y %H:%M", time.localtime(until)) if until else "навсегда"
+        bot.send_message(chat, f"<b>{esc(name or '—')}</b> {esc('@' + un) if un else ''}\nID: <code>{uid_}</code>\nДо: {when}\nПричина: {esc(reason) or '—'}",
+                         parse_mode="HTML", reply_markup=ikb([[("✅ Разбанить", f"unban:{uid_}")]]))
+
+@bot.message_handler(content_types=["text", "photo", "document"])
+@guard_msg
+def any_msg(m):
+    if m.chat.type != "private": return
+    uid = m.from_user.id
+
+    if setting("maintenance") == "1" and uid not in ADMINS:
+        return bot.send_message(m.chat.id, tr(uid, 'maint_text'), parse_mode="HTML")
+
+    # Чёрный список (забаненный может только написать обжалование)
+    if uid not in ADMINS:
+        br = is_banned(uid)
+        if br:
+            if S.get(uid, {}).get("s") == "appeal":
+                return handle_state(m, S[uid])
+            return send_ban_notice(m.chat.id, uid, br)
+        if flood_hit(uid, limit=15, window=10):
+            auto_ban_flood(uid, m.from_user.first_name)
+            return
+
+    # Капча должна работать даже если пользователь ещё не согласился с правилами
+    if uid in S and S[uid].get("s") == "captcha":
+        return handle_state(m, S[uid])
+
+    if not q("SELECT 1 FROM agreements WHERE user_id=?", (uid,)):
+        return ask_lang(m.chat.id, uid)
+
+    reg(m)
+
+    # нажатие на нижние кнопки меню
+    act = MENU_MAP.get(norm(m.text)) if m.text else None
+    if act:
+        S.pop(uid, None)
+        if act == 'adm' and uid not in ADMINS: return
+        return ACTIONS[act](m.chat.id, uid)
+
+    if uid in S: return handle_state(m, S[uid])
+    bot.send_message(m.chat.id, tr(uid, 'need_menu'), reply_markup=main_kb(uid))
+
+def prod_sizes(sz):
+    return [x.strip() for x in (sz or "").split(",") if x.strip()] or ["-"]
+
+def cart_count(uid):
+    return q("SELECT COALESCE(SUM(qty),0) FROM cart WHERE user_id=?", (uid,))[0][0]
+
+def prod_kb(uid, pid):
+    lang = get_lang(uid)
+    p = q("SELECT cat_id,sizes,photo FROM products WHERE id=?", (pid,))
+    if not p: return None
+    cat, sz, ph = p[0]
+    sizes = prod_sizes(sz)
+    btns = []
+    for i, s in enumerate(sizes):
+        n_ = stock_of(pid, s)
+        if n_ is not None and n_ <= 0:
+            btns.append((f"❌ {s}" if s != "-" else ("❌ Нет в наличии" if lang=='ru' else "❌ Out of stock"), f"oos:{pid}"))
+        else:
+            btns.append(((s if s != "-" else ("🛒 В корзину" if lang=='ru' else "🛒 Add to cart")), f"add:{pid}:{i}"))
+    is_fav = q("SELECT 1 FROM favorites WHERE user_id=? AND product_id=?", (uid, pid))
+    fav_btn = ("💔 Убрать" if is_fav else "❤️ В избранное", f"unfav:{pid}" if is_fav else f"fav:{pid}")
+    photos = [x.strip() for x in (ph or "").split(",") if x.strip()]
+    extra = [[("🖼 Ещё фото", f"gallery:{pid}:1")]] if len(photos) > 1 else []
+    cnt = cart_count(uid)
+    cart_lbl = tr(uid, 'cart_btn') + (f" ({cnt})" if cnt else "")
+    return ikb([btns[i:i + 4] for i in range(0, len(btns), 4)] + [[fav_btn]] + extra +
+               [[(cart_lbl, "menu_cart"), (tr(uid, 'back_btn'), f"cat:{cat}")]])
+
+def refresh_prod_kb(c, uid, pid):
+    kb = prod_kb(uid, pid)
+    if kb:
+        try: bot.edit_message_reply_markup(c.message.chat.id, c.message.message_id, reply_markup=kb)
+        except Exception: pass
+
+@bot.callback_query_handler(func=lambda c: not c.data.startswith("menu_") and not c.data.startswith("onboard_") and not c.data.startswith("set_lang_"))
+@guard_cb
+def cb(c):
+    d = c.data.split(":"); a = d[0]; uid = c.from_user.id; chat = c.message.chat.id; toast = None
+    lang = get_lang(uid)
+
+    if a == "pre_ok":
+        st = S.get(uid)
+        if not st or st["s"] != "pre_ok": toast = "Устарело" if lang=='ru' else "Expired"
+        else:
+            items = f"🏷 Название: {st['name']}\n📏 Размер/рост/вес: {st['size']}\n💰 Бюджет: {st['budget']} ₽"
+            oid = qi("INSERT INTO orders(user_id,items,total,discount,promo,name,phone,address,status,preorder,ts) VALUES(?,?,0,0,NULL,?,'—','—','new',1,?)", (uid, items, c.from_user.first_name, int(time.time())))
+            S.pop(uid, None)
+            bot.send_message(chat, (f"✅ <b>Заявка #{oid} принята!</b>\n\n6️⃣ С вами свяжутся в ближайшее время 💛" if lang=='ru' else f"✅ <b>Request #{oid} accepted!</b>\n\n6️⃣ We will contact you soon 💛"), parse_mode="HTML", reply_markup=back_kb(uid))
+            tx, kb = order_card(oid); notify_admins(tx, kb, st.get("photo"))
+            try: bot.edit_message_reply_markup(chat, c.message.message_id, reply_markup=None)
+            except Exception: pass
+    elif a == "pre_no":
+        S.pop(uid, None)
+        try: bot.edit_message_reply_markup(chat, c.message.message_id, reply_markup=None)
+        except Exception: pass
+        bot.send_message(chat, "❌ Заявка отменена" if lang=='ru' else "❌ Request cancelled", reply_markup=back_kb(uid))
+
+    # ---------- ЧЕК ОПЛАТЫ ----------
+    elif a == "send_proof":
+        oid = int(d[1])
+        r = q("SELECT status, payment_proof FROM orders WHERE id=? AND user_id=?", (oid, uid))
+        if not r:
+            toast = "Заказ не найден" if lang == 'ru' else "Order not found"
+        elif r[0][0] not in ("conf", "paid"):
+            toast = "Чек можно отправить только по подтверждённому заказу" if lang == 'ru' else "Only for confirmed orders"
+        elif r[0][1]:
+            toast = "Чек уже прикреплён" if lang == 'ru' else "Check already attached"
+        else:
+            S[uid] = {"s": "send_proof", "oid": oid}
+            bot.send_message(chat, f"📎 Пришлите <b>фото</b> или <b>PDF</b> чека по заказу #{oid}\n\n/cancel — отмена" if lang == 'ru' else f"📎 Send a <b>photo</b> or <b>PDF</b> of the check for order #{oid}\n\n/cancel — cancel", parse_mode="HTML")
+    elif a == "view_proof" and uid in ADMINS:
+        oid = int(d[1])
+        r = q("SELECT payment_proof, proof_type FROM orders WHERE id=?", (oid,))
+        if not r or not r[0][0]:
+            toast = "Чек не найден"
+        else:
+            proof, ptype = r[0]
+            try:
+                if ptype == "photo":
+                    bot.send_photo(chat, proof, caption=f"📎 Чек по заказу #{oid}")
+                else:
+                    bot.send_document(chat, proof, caption=f"📎 Чек по заказу #{oid}")
+            except Exception:
+                toast = "Не удалось отправить файл"
+
+    # ---------- ЦЕНА ОТ МЕНЕДЖЕРА ----------
+    elif a == "set_price" and uid in ADMINS:
+        oid = int(d[1])
+        S[uid] = {"s": "set_price", "oid": oid}
+        bot.send_message(chat, f"💵 Введите цену для заказа #{oid} (только цифры):")
+    elif a == "set_track" and uid in ADMINS:
+        oid = int(d[1])
+        S[uid] = {"s": "set_track", "oid": oid}
+        bot.send_message(chat, f"🚚 Введите трек-номер для заказа #{oid}:")
+    elif a == "price_ok":
+        oid = int(d[1])
+        r = q("SELECT user_id, manager_price FROM orders WHERE id=?", (oid,))
+        if r and r[0][0] == uid and r[0][1]:
+            q("UPDATE orders SET client_ok=1 WHERE id=?", (oid,))
+            bot.send_message(chat, f"✅ Вы согласились с ценой {r[0][1]} ₽ по заказу #{oid}.\nМенеджер скоро пришлёт реквизиты.")
+            notify_admins(f"✅ Клиент согласился с ценой {r[0][1]} ₽ по заказу #{oid}")
+            try: bot.edit_message_reply_markup(chat, c.message.message_id, reply_markup=None)
+            except Exception: pass
+        else:
+            toast = "Недоступно"
+    elif a == "price_no":
+        oid = int(d[1])
+        r = q("SELECT user_id FROM orders WHERE id=?", (oid,))
+        if r and r[0][0] == uid:
+            q("UPDATE orders SET client_ok=-1 WHERE id=?", (oid,))
+            bot.send_message(chat, f"❌ Вы отказались от цены по заказу #{oid}.")
+            notify_admins(f"❌ Клиент отказался от цены по заказу #{oid}")
+            try: bot.edit_message_reply_markup(chat, c.message.message_id, reply_markup=None)
+            except Exception: pass
+        else:
+            toast = "Недоступно"
+
+    # ---------- РЕКВИЗИТЫ ----------
+    elif a == "send_req" and uid in ADMINS:
+        oid = int(d[1])
+        S[uid] = {"s": "send_req", "oid": oid}
+        bot.send_message(chat, f"💳 Введите реквизиты для заказа #{oid} (можно несколькими строками):")
+    elif a == "ban" and uid in ADMINS:
+        target = int(d[1])
+        if target in ADMINS: toast = "Нельзя"
+        else: ban_menu(chat, target)
+    elif a == "bn" and uid in ADMINS:
+        target, secs = int(d[1]), int(d[2])
+        S[uid] = {"s": "ban_reason", "target": target, "secs": secs}
+        try: bot.edit_message_text(f"🚫 {target} — {dur_label(secs)}\n\nНапишите причину (она будет показана пользователю) или «-» без причины:", chat, c.message.message_id)
+        except Exception: bot.send_message(chat, "Напишите причину или «-»:")
+    elif a == "bn_x":
+        S.pop(uid, None); dele(chat, c.message.message_id)
+    elif a == "appeal":
+        if is_banned(uid):
+            S[uid] = {"s": "appeal"}
+            bot.send_message(chat, "📩 Напишите одним сообщением, почему бан нужно снять:" if lang == 'ru' else "📩 Write one message explaining why the ban should be lifted:")
+        else:
+            toast = "Бан уже снят" if lang == 'ru' else "Ban already lifted"
+    elif a == "unban" and uid in ADMINS:
+        target = int(d[1])
+        q("DELETE FROM blacklist WHERE user_id=?", (target,))
+        toast = f"✅ {target} разбанен"
+        safe_send(target, "✅ Доступ к боту восстановлен.")
+    elif a == "reorder":
+        oid = int(d[1])
+        r = q("SELECT items, total FROM orders WHERE id=? AND user_id=? AND preorder=0", (oid, uid))
+        if not r:
+            toast = "Нельзя повторить"
+        else:
+            # Просто сообщаем, что нужно заново набрать — полноценный парсинг items сложный
+            bot.send_message(chat, f"🔄 Чтобы повторить заказ #{oid}, откройте каталог и добавьте товары заново.\n\nСостав прошлого заказа:\n{esc(r[0][0])}\n\nСумма была: {r[0][1]} ₽", parse_mode="HTML", reply_markup=ikb([[(tr(uid, 'cat_btn'), "menu_cat")]]))
+    elif a == "ask_order":
+        oid = int(d[1])
+        r = q("SELECT 1 FROM orders WHERE id=? AND user_id=?", (oid, uid))
+        if r:
+            S[uid] = {"s": "sup", "order_ref": oid}
+            bot.send_message(chat, f"💬 Напишите вопрос по заказу #{oid}:\n\n/cancel — отмена")
+
+    elif a == "of" and uid in ADMINS:
+        f = d[1]
+        if f == "new":
+            ids = q("SELECT id FROM orders WHERE status='new' ORDER BY id DESC LIMIT 12")
+        elif f == "conf":
+            ids = q("SELECT id FROM orders WHERE status='conf' ORDER BY id DESC LIMIT 12")
+        elif f == "paid":
+            ids = q("SELECT id FROM orders WHERE status='paid' ORDER BY id DESC LIMIT 12")
+        elif f == "ship":
+            ids = q("SELECT id FROM orders WHERE status='ship' ORDER BY id DESC LIMIT 12")
+        elif f == "pre":
+            ids = q("SELECT id FROM orders WHERE preorder=1 AND status NOT IN ('done','cancel') ORDER BY id DESC LIMIT 12")
+        elif f == "proof":
+            ids = q("SELECT id FROM orders WHERE payment_proof IS NOT NULL AND status NOT IN ('done','cancel') ORDER BY id DESC LIMIT 12")
+        else:
+            ids = q("SELECT id FROM orders WHERE status NOT IN ('done','cancel') ORDER BY id DESC LIMIT 12")
+        if not ids:
+            bot.send_message(chat, "Пусто")
+        else:
+            for (i,) in ids:
+                t, kb = order_card(i)
+                bot.send_message(chat, t, reply_markup=kb, parse_mode="HTML")
+
+    elif a == "cat":
+        prods = q("SELECT id,name,name_en,price FROM products WHERE cat_id=?", (int(d[1]),))
+        rows = []
+        for i, n_ru, n_en, p in prods:
+            name = n_ru if lang=='ru' else (n_en or n_ru)
+            rows.append([(f"{name} — {p} ₽", f"prod:{i}")])
+        rows.append([(tr(uid, 'back_btn'), "menu_cat")])
+        lbl = ("Товары:" if prods else "В этой категории пока пусто 🙈") if lang=='ru' else ("Products:" if prods else "This category is empty 🙈")
+        swap(c, lbl, ikb(rows))
+    elif a == "prod":
+        p = q("SELECT id,name,name_en,price,descr,descr_en,sizes,photo FROM products WHERE id=?", (int(d[1]),))
+        if not p:
+            toast = "Товар больше недоступен" if lang=='ru' else "Product is no longer available"
+        else:
+            pid, n_ru, n_en, pr, ds_ru, ds_en, sz, ph = p[0]
+            name = n_ru if lang=='ru' else (n_en or n_ru)
+            desc = ds_ru if lang=='ru' else (ds_en or ds_ru)
+            text = f"<b>{esc(name)}</b>\n\n{esc(desc)}\n\n💰 <b>{pr} ₽</b>"
+            if prod_sizes(sz) != ["-"]: text += "\n📏 Размер:" if lang=='ru' else "\n📏 Size:"
+            low = [f"{s_}: {n_}" for s_ in prod_sizes(sz) for n_ in [stock_of(pid, s_)] if n_ is not None and 0 < n_ <= 3]
+            if low: text += ("\n🔥 Осталось: " if lang=='ru' else "\n🔥 Left: ") + esc(", ".join(low))
+            photos = [x.strip() for x in (ph or "").split(",") if x.strip()]
+            kb = prod_kb(uid, pid)
+            try:
+                if photos: bot.send_photo(chat, photos[0], caption=text, reply_markup=kb, parse_mode="HTML")
+                else: bot.send_message(chat, text, reply_markup=kb, parse_mode="HTML")
+                dele(chat, c.message.message_id)   # удаляем старое только ПОСЛЕ успешной отправки
+            except Exception:
+                traceback.print_exc()
+                bot.send_message(chat, text, reply_markup=kb, parse_mode="HTML")
+    elif a == "gallery":
+        pid, idx = int(d[1]), int(d[2])
+        p = q("SELECT photo, name, name_en FROM products WHERE id=?", (pid,))
+        if p and p[0][0]:
+            photos = [x.strip() for x in p[0][0].split(",") if x.strip()]
+            if 0 <= idx < len(photos):
+                name = p[0][1] if lang=='ru' else (p[0][2] or p[0][1])
+                next_idx = (idx + 1) % len(photos)
+                kb = ikb([[(f"🖼 {idx+1}/{len(photos)} →", f"gallery:{pid}:{next_idx}")],
+                          [("🔙 К товару", f"prod:{pid}")]])
+                try:
+                    bot.edit_message_media(
+                        T.InputMediaPhoto(photos[idx], caption=f"<b>{name}</b>\n🖼 {idx+1}/{len(photos)}", parse_mode="HTML"),
+                        chat, c.message.message_id, reply_markup=kb)
+                except Exception:
+                    bot.send_photo(chat, photos[idx], caption=f"<b>{name}</b>\n🖼 {idx+1}/{len(photos)}", parse_mode="HTML", reply_markup=kb)
+    elif a == "fav":
+        pid = int(d[1])
+        q("INSERT OR IGNORE INTO favorites(user_id, product_id) VALUES(?,?)", (uid, pid))
+        toast = "❤️ Добавлено в избранное" if lang=='ru' else "❤️ Added to favorites"
+        refresh_prod_kb(c, uid, pid)
+    elif a == "unfav":
+        pid = int(d[1])
+        q("DELETE FROM favorites WHERE user_id=? AND product_id=?", (uid, pid))
+        toast = "Убрано из избранного" if lang=='ru' else "Removed from favorites"
+        if len(d) > 2 and d[2] == "l": dele(chat, c.message.message_id)
+        else: refresh_prod_kb(c, uid, pid)
+    elif a == "add":
+        pid = int(d[1])
+        p = q("SELECT sizes FROM products WHERE id=?", (pid,))
+        if not p:
+            toast = "Товар больше недоступен" if lang=='ru' else "Product is no longer available"
+        else:
+            sizes = prod_sizes(p[0][0])
+            size = sizes[int(d[2])] if d[2].isdigit() and int(d[2]) < len(sizes) else (d[2] if d[2] in sizes else None)
+            if size is None:
+                toast = "Откройте товар заново" if lang=='ru' else "Please reopen the product"
+            else:
+                lim = stock_of(pid, size)
+                cur_q = q("SELECT qty FROM cart WHERE user_id=? AND product_id=? AND size=?", (uid, pid, size))
+                if lim is not None and (cur_q[0][0] if cur_q else 0) + 1 > lim:
+                    toast = (f"Больше нет в наличии (в наличии: {lim})" if lim > 0 else "Нет в наличии") if lang=='ru' else "No more in stock"
+                    refresh_prod_kb(c, uid, pid)
+                else:
+                    q("INSERT INTO cart(user_id,product_id,size,qty,ts) VALUES(?,?,?,1,?) ON CONFLICT(user_id,product_id,size) DO UPDATE SET qty=qty+1, ts=excluded.ts", (uid, pid, size, int(time.time())))
+                    n = cart_count(uid)
+                    toast = f"✅ В корзине: {n} шт." if lang=='ru' else f"✅ In cart: {n}"
+                    refresh_prod_kb(c, uid, pid)
+    elif a == "q":
+        if len(d) == 3:   # новый формат q:rowid:delta
+            rid, dl = int(d[1]), int(d[2])
+            if dl == 0: q("DELETE FROM cart WHERE rowid=? AND user_id=?", (rid, uid))
+            else:
+                r_ = q("SELECT product_id,size,qty FROM cart WHERE rowid=? AND user_id=?", (rid, uid))
+                lim = stock_of(r_[0][0], r_[0][1]) if r_ else None
+                if dl > 0 and lim is not None and r_[0][2] + dl > lim:
+                    toast = f"Доступно только {lim} шт." if lang=='ru' else f"Only {lim} available"
+                else:
+                    q("UPDATE cart SET qty=qty+? WHERE rowid=? AND user_id=?", (dl, rid, uid))
+        else:             # старые кнопки q:pid:size:delta
+            pid, sz_, dl = int(d[1]), d[2], int(d[3])
+            if dl == 0: q("DELETE FROM cart WHERE user_id=? AND product_id=? AND size=?", (uid, pid, sz_))
+            else: q("UPDATE cart SET qty=qty+? WHERE user_id=? AND product_id=? AND size=?", (dl, uid, pid, sz_))
+        q("DELETE FROM cart WHERE user_id=? AND qty<=0", (uid,))
+        tx, kb = cart_view(uid); swap(c, tx, kb)
+    elif a == "clear":
+        q("DELETE FROM cart WHERE user_id=?", (uid,)); tx, kb = cart_view(uid); swap(c, tx, kb)
+    elif a == "promo":
+        S[uid] = {"s": "promo"}; bot.send_message(chat, "🎟 Введи промокод:" if lang=='ru' else "🎟 Enter promo:")
+    elif a == "checkout":
+        if not cart_data(uid)["rows"]: toast = "Пусто!" if lang=='ru' else "Empty!"
+        else: finish_checkout(uid, chat, c.from_user.first_name)
+    elif a == "doc":
+        if d[1] in ("terms", "agreement", "privacy"): swap(c, setting(f"{d[1]}_{lang}"), ikb([[(tr(uid, 'back_btn'), "menu_terms")]]))
+    elif a == "ap" and uid in ADMINS:
+        aid, dec = int(d[1]), d[2]
+        r = q("SELECT user_id,status FROM apps WHERE id=?", (aid,))
+        if not r: toast = "Не найдена"
+        elif r[0][1] != "new": toast = "Обработана"
+        else:
+            q("UPDATE apps SET status=? WHERE id=?", ("ok" if dec == "ok" else "no", aid))
+            safe_send(r[0][0], "🎉 Принята!" if dec == "ok" else "❌ Отклонена.")
+            toast = "✅" if dec == "ok" else "❌"
+            try: bot.edit_message_reply_markup(chat, c.message.message_id, reply_markup=None)
+            except Exception: pass
+    elif a == "rvs": swap(c, "Оцени:" if lang=='ru' else "Rate:", ikb([[(f"{i}⭐", f"rv:{d[1]}:{i}") for i in range(1, 6)]]))
+    elif a == "rv":
+        oid, n = int(d[1]), int(d[2])
+        if not q("SELECT 1 FROM orders WHERE id=? AND user_id=? AND status='done'", (oid, uid)) or q("SELECT 1 FROM reviews WHERE order_id=?", (oid,)): toast = "Недоступно"
+        else:
+            S[uid] = {"s": "rv_text", "order": oid, "rating": n}
+            bot.send_message(chat, f"{n}⭐. Напиши отзыв (или - ) и фото:" if lang=='ru' else f"{n}⭐. Write a review (or - ) and photo:")
+    elif a == "rvh" and uid in ADMINS:
+        q("UPDATE reviews SET status=CASE status WHEN 'show' THEN 'hide' ELSE 'show' END WHERE id=?", (int(d[1]),)); toast = "Изменено"
+    elif a == "rvd" and uid in ADMINS:
+        q("DELETE FROM reviews WHERE id=?", (int(d[1]),)); toast = "🗑"
+    elif a == "rvr" and uid in ADMINS:
+        S[uid] = {"s": "rv_reply", "rid": int(d[1])}; bot.send_message(chat, "✍️ Ответ на отзыв:")
+    elif a == "oc" and uid in ADMINS:
+        t, kb = order_card(int(d[1])); bot.send_message(chat, t, reply_markup=kb, parse_mode="HTML")
+    elif a == "st" and uid in ADMINS and not q("SELECT 1 FROM orders WHERE id=? AND status!=?", (int(d[1]), d[2])):
+        toast = "Уже в этом статусе / заказ не найден"
+    elif a == "st" and uid in ADMINS:
+        oid, code = int(d[1]), d[2]
+        q("UPDATE orders SET status=? WHERE id=?", (code, oid))
+        if code == "cancel": restore_stock(oid)
+        cu = q("SELECT user_id FROM orders WHERE id=?", (oid,))[0][0]
+        safe_send(cu, f"📦 Заказ #{oid}: {get_stat(cu, code)}")
+        if code == "conf":
+            try:
+                bot.send_message(cu,
+                    f"✅ Заказ #{oid} подтверждён.\n\n"
+                    "Менеджер пришлёт вам реквизиты.\n"
+                    "После оплаты зайдите в <b>Профиль</b> и отправьте чек (фото или PDF).",
+                    parse_mode="HTML",
+                    reply_markup=ikb([[("📎 Отправить чек", f"send_proof:{oid}")]]))
+            except Exception:
+                pass
+        if code == "ship":
+            # Сразу просим трек-номер
+            S[uid] = {"s": "set_track", "oid": oid}
+            bot.send_message(chat, f"🚚 Статус «Отправлен».\nВведите трек-номер для заказа #{oid}:")
+        if code == "done":
+            fr = q("SELECT ref_by, ref_rewarded FROM users WHERE id=?", (cu,))
+            if fr and fr[0][0] and not fr[0][1]:
+                q("UPDATE users SET ref_rewarded=1 WHERE id=?", (cu,))
+                q("UPDATE users SET ref_bonus=COALESCE(ref_bonus,0)+1 WHERE id=?", (fr[0][0],))
+                safe_send(fr[0][0], f"🎁 Друг выполнил заказ! Бонус {REF_OWNER}%.")
+            try: bot.send_message(cu, "Спасибо за покупку! 💛 Оставь отзыв:", reply_markup=ikb([[("✍️ Отзыв", f"rvs:{oid}")]]))
+            except Exception: pass
+        t, kb = order_card(oid)
+        try: bot.edit_message_text(t, chat, c.message.message_id, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            try: bot.edit_message_caption(t[:1000], chat, c.message.message_id, reply_markup=kb, parse_mode="HTML")
+            except Exception: pass
+        toast = f"Статус: {get_stat(uid, code)}"
+    elif a == "reply" and uid in ADMINS:
+        S[uid] = {"s": "reply", "to": int(d[1])}; bot.send_message(chat, "✍️ Ответ клиенту:")
+    elif a == "apc" and uid in ADMINS:
+        S[uid] = {"s": "p_name", "cat": int(d[1])}; bot.send_message(chat, "Название (RU):")
+    elif a == "dp" and uid in ADMINS:
+        q("DELETE FROM products WHERE id=?", (int(d[1]),)); q("DELETE FROM cart WHERE product_id=?", (int(d[1]),)); q("DELETE FROM favorites WHERE product_id=?", (int(d[1]),)); toast = "🗑 Удалён"
+    elif a == "dc" and uid in ADMINS:
+        q("DELETE FROM cart WHERE product_id IN (SELECT id FROM products WHERE cat_id=?)", (int(d[1]),)); q("DELETE FROM favorites WHERE product_id IN (SELECT id FROM products WHERE cat_id=?)", (int(d[1]),)); q("DELETE FROM products WHERE cat_id=?", (int(d[1]),)); q("DELETE FROM categories WHERE id=?", (int(d[1]),)); toast = "🗑 Удалена"
+    elif a == "dpr" and uid in ADMINS:
+        q("DELETE FROM promos WHERE code=?", (d[1],)); toast = "🗑"
+    elif a == "oos":
+        toast = ("❌ Нет в наличии. Добавьте в ❤️ избранное — сообщим, когда появится 🔔" if lang=='ru'
+                 else "❌ Out of stock. Add to ❤️ favorites and we'll notify you 🔔")
+    elif a == "stk" and uid in ADMINS:
+        pid = int(d[1])
+        p = q("SELECT name,sizes FROM products WHERE id=?", (pid,))
+        if p:
+            cur = q("SELECT size,qty FROM stock WHERE product_id=?", (pid,))
+            S[uid] = {"s": "stk_set", "pid": pid}
+            bot.send_message(chat, f"📦 <b>{esc(p[0][0])}</b>\nРазмеры: {esc(p[0][1] or '-')}\nСейчас: {esc(', '.join(f'{k}:{v}' for k, v in cur) or 'без лимита')}\n\nПришлите остатки так:\n<code>S:5, M:0, L:3</code>\n(без размеров: <code>-:5</code>)\n«-» — снять лимит.", parse_mode="HTML")
+    elif a == "pp" and uid in ADMINS:
+        pid = int(d[1])
+        p = q("SELECT name,price FROM products WHERE id=?", (pid,))
+        if p:
+            S[uid] = {"s": "price_set", "pid": pid}
+            bot.send_message(chat, f"✏️ {p[0][0]}\nСейчас: {p[0][1]} ₽\nНовая цена (число):")
+    elif a == "adm" and uid in ADMINS:
+        x = d[1]
+        if x == "orders":
+            bot.send_message(chat, "📦 Фильтр заказов:", reply_markup=ikb([
+                [("🆕 Новые", "of:new"), ("✅ Подтверждённые", "of:conf")],
+                [("💳 Оплаченные", "of:paid"), ("🚚 Отправленные", "of:ship")],
+                [("🧵 Под заказ", "of:pre"), ("📎 С чеком", "of:proof")],
+                [("Все активные", "of:active")]
+            ]))
+        elif x == "users":
+            total_u = q("SELECT COUNT(*) FROM users")[0][0]
+            us = q("SELECT id, name, username, lang, ts FROM users ORDER BY ts DESC LIMIT 30")
+            if not us:
+                bot.send_message(chat, "Нет пользователей")
+            else:
+                bot.send_message(chat, f"👥 <b>Пользователи</b> (всего {total_u}, показаны последние 30):", parse_mode="HTML")
+                for i, n, un, ln, ts in us:
+                    u_str = f"@{un}" if un else "—"
+                    flag = "🇷🇺" if ln == 'ru' else "🇬🇧"
+                    cnt_ord = q("SELECT COUNT(*) FROM orders WHERE user_id=?", (i,))[0][0]
+                    banned = "🚫" if is_banned(i) else ""
+                    date = time.strftime("%d.%m.%Y", time.localtime(ts)) if ts else "—"
+                    text = f"{flag}{banned} <b>{esc(n)}</b> | {esc(u_str)}\nID: <code>{i}</code> | Заказов: {cnt_ord} | {date}"
+                    bot.send_message(chat, text, parse_mode="HTML", reply_markup=ikb([
+                        [("💬 Написать", f"reply:{i}"), ("📦 Заказы", f"user_orders:{i}")],
+                        [("🚫 В ЧС", f"ban:{i}") if not banned else ("✅ Разбан", f"unban:{i}")]
+                    ]))
+        elif x == "reviews":
+            rs = q("SELECT id,rating,text,name,status,photo FROM reviews ORDER BY id DESC LIMIT 10")
+            if not rs: bot.send_message(chat, "Нет отзывов")
+            for i, r, tx, n, st_, ph in rs:
+                t_ = f"⭐ #{i} {r}/5 — {n}\n{tx}"
+                kb_ = ikb([[("👁 Скрыть/показать", f"rvh:{i}"), ("🗑", f"rvd:{i}")], [("💬 Ответить", f"rvr:{i}")]])
+                if ph: bot.send_photo(chat, ph, caption=t_[:1000], reply_markup=kb_)
+                else: bot.send_message(chat, t_, reply_markup=kb_)
+        elif x == "stats":
+            bot.send_message(chat, stats_text(), parse_mode="HTML")
+        elif x == "addcat": S[uid] = {"s": "addcat"}; bot.send_message(chat, "Название категории (RU):")
+        elif x == "addprod":
+            cats = q("SELECT id,name FROM categories")
+            if not cats: bot.send_message(chat, "Сначала категорию")
+            else: bot.send_message(chat, "Категория:", reply_markup=ikb([[(n, f"apc:{i}")] for i, n in cats]))
+        elif x == "delprod":
+            ps = q("SELECT id,name FROM products LIMIT 60")
+            bot.send_message(chat, "Удалить:" if ps else "Пусто", reply_markup=ikb([[(n, f"dp:{i}")] for i, n in ps]))
+        elif x == "delcat":
+            cs = q("SELECT id,name FROM categories")
+            bot.send_message(chat, "Удалить:" if cs else "Пусто", reply_markup=ikb([[(n, f"dc:{i}")] for i, n in cs]))
+        elif x == "promos":
+            ps = q("SELECT code,percent,uses FROM promos")
+            text = "🎟 Промокоды:\n" + ("\n".join(f"{c_} — {p}% — {'∞' if u < 0 else u}" for c_, p, u in ps) or "Пусто")
+            bot.send_message(chat, text, reply_markup=ikb([[(f"🗑 {c_}", f"dpr:{c_}")] for c_, _, _ in ps] + [[("➕ Создать", "adm:addpromo")]]))
+        elif x == "addpromo": S[uid] = {"s": "pr_code"}; bot.send_message(chat, "Код (напр. SALE10):")
+        elif x == "news": S[uid] = {"s": "news"}; bot.send_message(chat, "Текст новости (с фото уйдёт всем):")
+        elif x == "txts":
+            bot.send_message(chat, "Какой текст?", reply_markup=ikb([[("📦 Условия", "adm:txt:terms")], [("📄 Соглашение", "adm:txt:agreement")], [("🔒 Политика", "adm:txt:privacy")], [("🔙 Назад", "menu_adm")]]))
+        elif x == "txt" and d[2] in ("terms", "agreement", "privacy"):
+            S[uid] = {"s": "txt", "key": d[2]}
+            bot.send_message(chat, "Сейчас:\n\n" + setting(d[2]) + "\n\nНовый текст:")
+        elif x == "apps":
+            ap = q("SELECT id,name,username,user_id,text FROM apps WHERE status='new' ORDER BY id DESC LIMIT 10")
+            if not ap: bot.send_message(chat, "Новых нет")
+            for i, n, un, u_, tx in ap:
+                bot.send_message(chat, f"💼 #{i} {n} ({un}, id {u_})\n\n{tx}", reply_markup=ikb([[("✅", f"ap:{i}:ok"), ("❌", f"ap:{i}:no")]]))
+        elif x == "hiring":
+            q("INSERT OR REPLACE INTO settings VALUES('hiring',?)", ("0" if setting("hiring") == "1" else "1",))
+            try: bot.edit_message_reply_markup(chat, c.message.message_id, reply_markup=admin_kb())
+            except Exception: bot.send_message(chat, "⚙️ Админ-панель", reply_markup=admin_kb())
+            toast = "Открыт" if setting("hiring") == "1" else "Закрыт"
+        elif x == "maint":
+            new_val = "0" if setting("maintenance") == "1" else "1"
+            q("INSERT OR REPLACE INTO settings VALUES('maintenance',?)", (new_val,))
+            try: bot.edit_message_reply_markup(chat, c.message.message_id, reply_markup=admin_kb())
+            except Exception: bot.send_message(chat, "⚙️ Админ-панель", reply_markup=admin_kb())
+            toast = "Тех. работы ВКЛ" if new_val == "1" else "Тех. работы ВЫКЛ"
+        elif x == "banlist": show_banlist(chat)
+        elif x == "banid":
+            S[uid] = {"s": "ban_id"}
+            bot.send_message(chat, "Пришлите ID пользователя (его видно в карточке заказа и в «👥 Пользователи»):")
+        elif x == "stock":
+            ps = q("SELECT id,name FROM products LIMIT 60")
+            bot.send_message(chat, "📦 Выберите товар:" if ps else "Товаров нет", reply_markup=ikb([[(n, f"stk:{i}")] for i, n in ps]))
+        elif x == "price":
+            ps = q("SELECT id,name,price FROM products LIMIT 60")
+            bot.send_message(chat, "✏️ Выберите товар:" if ps else "Товаров нет", reply_markup=ikb([[(f"{n} — {p_} ₽", f"pp:{i}")] for i, n, p_ in ps]))
+        elif x == "export":
+            try:
+                f = export_orders_file()
+                bot.send_document(chat, f, caption=f"📥 Заказы на {time.strftime('%d.%m.%Y %H:%M')}")
+            except Exception as e:
+                toast = f"Ошибка: {e}"
+        elif x == "welcome":
+            cur = setting("welcome_promo")
+            S[uid] = {"s": "welcome_set"}
+            bot.send_message(chat, f"🎁 Сейчас: {cur or 'отключён'}\n\nПришлите код существующего промокода, который получает каждый новый клиент. «-» — отключить.")
+        elif x == "bc": S[uid] = {"s": "bc"}; bot.send_message(chat, "Сообщение для рассылки:")
+        elif x == "backup":
+            try:
+                with open(DB_PATH, "rb") as f:
+                    bot.send_document(chat, f, caption=f"💾 Бэкап базы\n{time.strftime('%Y-%m-%d %H:%M')}")
+                toast = "Бэкап отправлен"
+            except Exception as e:
+                toast = f"Ошибка: {e}"
+    elif a == "user_orders" and uid in ADMINS:
+        uid_ = int(d[1])
+        orders = q("SELECT id,total,status,preorder,items,manager_price,track FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid_,))
+        if not orders:
+            bot.send_message(chat, f"У пользователя {uid_} нет заказов")
+        else:
+            bot.send_message(chat, f"📦 <b>История заказов</b> id <code>{uid_}</code>:", parse_mode="HTML")
+            for i, tt, s, p, items, mprice, track in orders:
+                text = f"<b>#{i}</b> — {get_stat(uid_, s)}\n"
+                text += f"{'🧵 Под заказ' if p else '💰 ' + str(tt) + ' ₽'}\n"
+                if mprice: text += f"Цена менеджера: {mprice} ₽\n"
+                if track: text += f"Трек: <code>{esc(track)}</code>\n"
+                text += f"\n{esc(items[:400])}"
+                bot.send_message(chat, text, parse_mode="HTML", reply_markup=ikb([
+                    [("💬 Написать", f"reply:{uid_}"), ("📦 Карточка", f"oc:{i}")]
+                ]))
+    elif a == "menu_sup":
+        open_sup(chat, uid)
+    try: bot.answer_callback_query(c.id, toast)
+    except Exception: pass
+
+def _keepalive():
+    """Render Web Service требует открытый порт, иначе бот считается мёртвым."""
+    port = os.getenv("PORT")
+    if not port: return
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+        def do_HEAD(self): self.send_response(200); self.end_headers()
+        def log_message(self, *a): pass
+    HTTPServer(("0.0.0.0", int(port)), H).serve_forever()
+
+if __name__ == "__main__":
+    print(f"{SHOP}: бот запущен (Polling Mode)")
+    threading.Thread(target=_keepalive, daemon=True).start()
+    try: bot.remove_webhook()
+    except Exception: pass
+    bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
