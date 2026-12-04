@@ -126,7 +126,6 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS manager_price INTEGER;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS track TEXT;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS client_ok INTEGER DEFAULT 0;
 ALTER TABLE cart ADD COLUMN IF NOT EXISTS ts BIGINT;
-ALTER TABLE blacklist ADD COLUMN IF NOT EXISTS until BIGINT;
 
 CREATE TABLE IF NOT EXISTS stock(product_id INTEGER, size TEXT, qty INTEGER, PRIMARY KEY(product_id, size));
 CREATE TABLE IF NOT EXISTS order_items(order_id INTEGER, product_id INTEGER, size TEXT, qty INTEGER);
@@ -135,6 +134,7 @@ CREATE TABLE IF NOT EXISTS ticket_msgs(id SERIAL PRIMARY KEY, ticket_id INTEGER,
 CREATE TABLE IF NOT EXISTS stock_subs(user_id BIGINT, product_id INTEGER, size TEXT, PRIMARY KEY(user_id, product_id, size));
 CREATE TABLE IF NOT EXISTS favorites(user_id BIGINT, product_id INTEGER, PRIMARY KEY(user_id, product_id));
 CREATE TABLE IF NOT EXISTS blacklist(user_id BIGINT PRIMARY KEY, reason TEXT, ts BIGINT, until BIGINT);
+ALTER TABLE blacklist ADD COLUMN IF NOT EXISTS until BIGINT;
 
 CREATE TABLE IF NOT EXISTS admin_log(id SERIAL PRIMARY KEY, ts BIGINT, admin_id BIGINT, admin_name TEXT, action TEXT, details TEXT);
 CREATE TABLE IF NOT EXISTS collections(id SERIAL PRIMARY KEY, name TEXT, name_en TEXT);
@@ -386,7 +386,7 @@ LOG_TITLES = {
     "order_price": "💵 Цена заказа", "order_req": "💳 Реквизиты",
     "reply": "💬 Ответ клиенту", "ban": "🚫 Бан", "unban": "✅ Разбан",
     "category_add": "➕ Категория", "category_del": "🗑 Категория", "product_add": "➕ Товар", "product_del": "🗑 Товар",
-    "price": "✏️ Цена товара", "stock": "📦 Остатки", "promo_add": "🎟 Промокод", "promo_del": "🗑 Промокод",
+    "price": "✏️ Цена товара", "stock": "📦 Остатки", "promo_add": "🎟 Промокод", "promo_del": "🗑 Промокод", "promo_edit": "✏️ Промокод",
     "welcome_promo": "🎁 Приветств. промо", "news": "📰 Новость", "broadcast": "📢 Рассылка", "text": "📜 Текст",
     "review": "⭐ Отзыв", "app": "💼 Заявка", "hiring": "💼 Набор", "maintenance": "🛠 Техработы",
     "export": "📥 Экспорт заказов", "backup": "💾 Бэкап", "excel": "📥 Загрузка из Excel",
@@ -942,6 +942,8 @@ def guard_cb(fn):
     def w(c):
         uid = c.from_user.id
         try:
+            try: touch_user(c.from_user)
+            except Exception: traceback.print_exc()
             if not is_staff(uid):
                 if setting("maintenance") == "1":
                     bot.answer_callback_query(c.id, "🛠 Технические работы", show_alert=True); return
@@ -968,10 +970,19 @@ def guard_msg(fn):
     w.__name__ = fn.__name__
     return w
 
+_SEEN = {}   # uid -> (имя, username), которые уже записаны в базу
+def touch_user(u):
+    """Держит в базе актуальные имя и @username (пишет только если что-то изменилось)."""
+    key = (u.first_name, u.username)
+    if _SEEN.get(u.id) == key: return
+    q("INSERT INTO users(id,name,username,ts) VALUES(?,?,?,?) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, username=EXCLUDED.username, ts=COALESCE(users.ts, EXCLUDED.ts)",
+      (u.id, u.first_name, u.username, int(time.time())))
+    _SEEN[u.id] = key
+
 def reg(m):
     u = m.from_user
     q("INSERT INTO users(id,name,username,ts) VALUES(?,?,?,?) ON CONFLICT (id) DO NOTHING", (u.id, u.first_name, u.username, int(time.time())))
-    q("UPDATE users SET name=?, username=? WHERE id=?", (u.first_name, u.username, u.id))
+    touch_user(u)
 
 _BU = []
 def bot_username():
@@ -1382,18 +1393,37 @@ def cart_data(uid):
     disc = sub * pct // 100
     return dict(rows=rows, sub=sub, pct=pct, disc=disc, total=sub - disc, code=code if kind == "promo" else None, label=label, kind=kind)
 
+def cart_sync(uid):
+    """Приводит корзину в порядок: убирает исчезнувшие товары/размеры и подрезает количество по остаткам.
+    Возвращает список заметок для клиента (пустой, если всё в порядке)."""
+    ru = get_lang(uid) == 'ru'
+    notes = []
+    rows = q("SELECT c.product_id,c.size,c.qty,p.name,p.name_en,p.sizes FROM cart c LEFT JOIN products p ON p.id=c.product_id WHERE c.user_id=? ORDER BY c.seq", (uid,))
+    for pid, size, qty, n_ru, n_en, sizes in rows:
+        name = (esc(n_ru if ru else (n_en or n_ru)) if n_ru else f"#{pid}") + sz_label(size)
+        lim = stock_of(pid, size) if n_ru is not None else None
+        if n_ru is None or size not in prod_sizes(sizes) or qty <= 0 or (lim is not None and lim <= 0):
+            q("DELETE FROM cart WHERE user_id=? AND product_id=? AND size=?", (uid, pid, size))
+            if qty > 0: notes.append(f"• {name} — " + ("недоступен, убран из корзины" if ru else "unavailable, removed from cart"))
+        elif lim is not None and qty > lim:
+            q("UPDATE cart SET qty=? WHERE user_id=? AND product_id=? AND size=?", (lim, uid, pid, size))
+            notes.append(f"• {name} — " + (f"в наличии только {lim} шт." if ru else f"only {lim} in stock"))
+    return notes
+
 def cart_view(uid):
     lang = get_lang(uid)
+    notes = cart_sync(uid)
     d = cart_data(uid)
+    note_txt = (("⚠️ Корзина обновлена:\n" if lang == 'ru' else "⚠️ Cart updated:\n") + "\n".join(notes) + "\n\n") if notes else ""
     if not d["rows"]:
-        return "🛒 Корзина пуста" if lang == 'ru' else "🛒 Cart is empty", ikb([[(tr(uid, 'cat_btn'), "menu_cat")], [(tr(uid, 'back_btn'), "menu_back")]])
+        return note_txt + ("🛒 Корзина пуста" if lang == 'ru' else "🛒 Cart is empty"), ikb([[(tr(uid, 'cat_btn'), "menu_cat")], [(tr(uid, 'back_btn'), "menu_back")]])
 
     lines = []
     for _, s, qty, n_ru, n_en, pr, _rid in d["rows"]:
         name = esc(n_ru if lang == 'ru' else (n_en or n_ru))
         lines.append(f"• {name}{sz_label(s)} ×{qty} = {qty * pr} ₽")
 
-    text = ("🛒 <b>Твоя корзина:</b>\n\n" if lang == 'ru' else "🛒 <b>Your Cart:</b>\n\n") + "\n".join(lines) + f"\n\n{'Сумма' if lang == 'ru' else 'Subtotal'}: {d['sub']} ₽"
+    text = note_txt + ("🛒 <b>Твоя корзина:</b>\n\n" if lang == 'ru' else "🛒 <b>Your Cart:</b>\n\n") + "\n".join(lines) + f"\n\n{'Сумма' if lang == 'ru' else 'Subtotal'}: {d['sub']} ₽"
     if d["disc"]: text += f"\n{d['label']} (-{d['pct']}%): -{d['disc']} ₽"
     text += f"\n💰 <b>{'Итого' if lang == 'ru' else 'Total'}: {d['total']} ₽</b>"
 
@@ -1403,7 +1433,9 @@ def cart_view(uid):
         label = f"{name[:14]}{'' if s == '-' else ' ' + s[:8]} ×{qty}"
         rows.append([("➖", f"q:{pid}:{s}:-1"), (label, "noop"), ("➕", f"q:{pid}:{s}:1"), ("❌", f"q:{pid}:{s}:0")])
 
-    rows.append([("🎟 Промокод" if lang == 'ru' else "🎟 Promo", "promo"), ("🗑 Очистить" if lang == 'ru' else "🗑 Clear", "clear")])
+    rows.append([(("🎟 Сменить промокод" if d["code"] else "🎟 Промокод") if lang == 'ru' else ("🎟 Change promo" if d["code"] else "🎟 Promo"), "promo"),
+                 ("🗑 Очистить" if lang == 'ru' else "🗑 Clear", "clear")])
+    if d["code"]: rows.append([("❌ Убрать промокод" if lang == 'ru' else "❌ Remove promo", "unpromo")])
     rows.append([("✅ Оформить заказ" if lang == 'ru' else "✅ Checkout", "checkout")])
     rows.append([(tr(uid, 'back_btn'), "menu_back")])
     return text, ikb(rows)
@@ -1450,14 +1482,12 @@ def finish_checkout(uid, chat, name):
 
 def _finish_checkout(uid, chat, name):
     lang = get_lang(uid)
+    notes = cart_sync(uid)   # убираем исчезнувшие товары и подрезаем по остаткам ДО оформления
     d = cart_data(uid)
-    if not d["rows"]: return bot.send_message(chat, "Корзина пуста" if lang == 'ru' else "Cart empty", reply_markup=ikb([[(tr(uid, 'back_btn'), "menu_back")]]))
-    for pid_, s_, qty_, n_ru_, n_en_, pr_, _r in d["rows"]:
-        lim = stock_of(pid_, s_)
-        if lim is not None and qty_ > lim:
-            return bot.send_message(chat, (f"⚠️ «{n_ru_}»{'' if s_ == '-' else ' (' + s_ + ')'}: в наличии только {lim} шт. Измените корзину." if lang=='ru'
-                                           else f"⚠️ \"{n_en_ or n_ru_}\": only {lim} left. Please edit your cart."),
-                                    reply_markup=ikb([[("🛒 Корзина" if lang=='ru' else "🛒 Cart", "menu_cart")]]))
+    if notes or not d["rows"]:
+        tx, kb = cart_view(uid)
+        head = (("⚠️ Корзина изменилась:\n" if lang == 'ru' else "⚠️ Your cart changed:\n") + "\n".join(notes) + "\n\n") if notes else ""
+        return bot.send_message(chat, head + tx, parse_mode="HTML", reply_markup=kb)
     items = "\n".join(f"• {n_ru if lang=='ru' else (n_en or n_ru)}{'' if s == '-' else ' (' + s + ')'} ×{qty} = {qty * pr} ₽" for _, s, qty, n_ru, n_en, pr, _rid in d["rows"])
     oid = qi("INSERT INTO orders(user_id,items,total,discount,promo,name,phone,address,status,preorder,ts) VALUES(?,?,?,?,?,?,'—','—','new',0,?)", (uid, items, d["total"], d["disc"], d["label"], name, int(time.time())))
     for pid_, s_, qty_, n_ru_, n_en_, pr_, _r in d["rows"]:
@@ -1470,7 +1500,10 @@ def _finish_checkout(uid, chat, name):
     elif d["kind"] == "owner": q("UPDATE users SET ref_bonus=ref_bonus-1 WHERE id=? AND ref_bonus>0", (uid,))
     q("DELETE FROM cart WHERE user_id=?", (uid,))
     q("UPDATE users SET promo=NULL WHERE id=?", (uid,))
-    bot.send_message(chat, f"✅ Заказ #{oid} оформлен!" if lang == 'ru' else f"✅ Order #{oid} placed!", reply_markup=ikb([[(tr(uid, 'back_btn'), "menu_back")]]))
+    summary = esc(items) + "\n\n" + (f"🎟 {esc(d['label'])}: -{d['disc']} ₽\n" if d["disc"] else "") + f"💰 <b>{'Итого' if lang == 'ru' else 'Total'}: {d['total']} ₽</b>"
+    bot.send_message(chat, (f"✅ <b>Заказ #{oid} оформлен!</b>\n\n{summary}\n\nМенеджер скоро свяжется с вами 💛" if lang == 'ru'
+                            else f"✅ <b>Order #{oid} placed!</b>\n\n{summary}\n\nA manager will contact you soon 💛"),
+                     parse_mode="HTML", reply_markup=ikb([[("👤 Профиль" if lang == 'ru' else "👤 Profile", "menu_prof")], [(tr(uid, 'back_btn'), "menu_back")]]))
     t, kb = order_card(oid); notify_admins(t, kb, perm="orders")
 
 # ====================== ГЛАВНОЕ МЕНЮ (кнопки внизу) ======================
@@ -1516,8 +1549,11 @@ def open_pre(chat, uid):
                 "📸 <b>Step 1.</b> Send a photo of the item\n\n/cancel — cancel")
     bot.send_message(chat, text, parse_mode="HTML", reply_markup=back_kb(uid))
 
-BOT_VERSION = "1.2.0"
+BOT_VERSION = "1.3.0"
 CHANGELOG = {
+    "1.3.0": ["Админка: отдельная вкладка «Промокоды» (создание, скидка, лимит, приветственный, удаление, статистика)",
+              "Пользователи: ID и @username в списке, карточка, поиск, листание",
+              "Корзина: проверка остатков и наличия, убрать промокод, рабочий «Повторить заказ», итог после оформления"],
     "1.2.0": ["Диалог с менеджером: обращения с номерами, история переписки, закрытие",
               "Версия бота в профиле",
               "Подписка на размер: пуш «снова в наличии»",
@@ -1756,12 +1792,12 @@ def admin_kb():
         [("👥 Пользователи", "adm:users"), ("💼 Заявки", "adm:apps")],
         [("➕ Категория", "adm:addcat"), ("➕ Товар", "adm:addprod")],
         [("🗑 Товар", "adm:delprod"), ("🗑 Категория", "adm:delcat")],
-        [("➕ Промокод", "adm:addpromo"), ("🎟 Промокоды", "adm:promos")],
+        [("🎟 Промокоды", "adm:promos")],
         [("📰 Новость", "adm:news"), ("📢 Рассылка", "adm:bc")],
         [("⭐ Отзывы", "adm:reviews")],
         [(hire, "adm:hiring")], [(maint, "adm:maint")],
         [("📦 Остатки", "adm:stock"), ("✏️ Цена", "adm:price")],
-        [("📥 Экспорт заказов", "adm:export"), ("🎁 Приветств. промо", "adm:welcome")],
+        [("📥 Экспорт заказов", "adm:export")],
         [("🚫 Бан-лист", "adm:banlist"), ("➕ Бан по ID", "adm:banid")],
         [("📜 Тексты", "adm:txts"), ("💾 Бэкап БД", "adm:backup")],
         [("♻️ Восстановить из бэкапа", "adm:restore")],
@@ -1772,6 +1808,107 @@ def admin_kb():
     ])
 
 def admin_menu(chat): bot.send_message(chat, "⚙️ <b>Админ-панель</b>", parse_mode="HTML", reply_markup=admin_kb())
+
+# ====================== АДМИНКА: ПОЛЬЗОВАТЕЛИ ======================
+USERS_PAGE = 8
+USER_SEARCH = {}   # id админа/менеджера -> строка поиска в разделе «Пользователи»
+
+def _uname(un): return f"@{esc(un)}" if un else "нет username"
+
+def users_view(uid, page=0):
+    """Список пользователей: ID и @username видны сразу, по кнопке — карточка. Поиск по ID, @username и имени."""
+    qs = USER_SEARCH.get(uid)
+    if qs:
+        like = f"%{qs}%"
+        where, args = "WHERE id::text LIKE ? OR COALESCE(username,'') ILIKE ? OR COALESCE(name,'') ILIKE ?", (like, like, like)
+    else:
+        where, args = "", ()
+    total_all = q("SELECT COUNT(*) FROM users")[0][0]
+    total = q(f"SELECT COUNT(*) FROM users {where}", args)[0][0]
+    pages = max(1, -(-total // USERS_PAGE))
+    page = min(max(page, 0), pages - 1)
+    rows = q(f"SELECT id,name,username,lang,ts FROM users {where} ORDER BY ts DESC NULLS LAST, id DESC LIMIT ? OFFSET ?", args + (USERS_PAGE, page * USERS_PAGE))
+    head = f"👥 <b>Пользователи</b> — всего {total_all}"
+    if qs: head += f"\n🔍 Поиск: «{esc(qs)}» — найдено {total}"
+    lines, kb = [], []
+    for n, (i, name, un, ln, ts) in enumerate(rows, page * USERS_PAGE + 1):
+        ban = "🚫 " if is_banned(i) else ""
+        lines.append(f"{n}. {ban}<b>{esc(name or '—')}</b>\n    🆔 <code>{i}</code> · {_uname(un)}")
+        kb.append([(f"{ban}{'@' + un if un else (name or '—')} · {i}"[:60], f"uc:{i}:{page}")])
+    text = head + "\n\n" + ("\n".join(lines) if lines else ("Ничего не найдено." if qs else "Пользователей пока нет."))
+    nav = []
+    if page > 0: nav.append(("⬅️", f"ul:{page - 1}"))
+    nav.append((f"{page + 1}/{pages}", "noop"))
+    if page + 1 < pages: nav.append(("➡️", f"ul:{page + 1}"))
+    kb.append(nav)
+    kb.append([("🔍 Поиск", "ul:s")] + ([("✖️ Сбросить поиск", "ul:x")] if qs else []))
+    kb.append([("🔙 Админ-панель", "menu_adm")] if uid in ADMINS else [("🔙 Панель менеджера", "menu_mgr")])
+    return text, ikb(kb)
+
+def user_card(target, viewer, page=0):
+    r = q("SELECT id,name,username,lang,ts FROM users WHERE id=?", (target,))
+    if not r: return None, None
+    i, name, un, ln, ts = r[0]
+    cnt, spent = q("SELECT COUNT(*), COALESCE(SUM(CASE WHEN preorder=0 AND status!='cancel' THEN total ELSE 0 END),0) FROM orders WHERE user_id=?", (i,))[0]
+    ban = is_banned(i)
+    date = time.strftime("%d.%m.%Y", time.localtime(ts)) if ts else "—"
+    text = (f"👤 <b>{esc(name or '—')}</b>\n🆔 ID: <code>{i}</code>\n🔗 Username: {_uname(un)}\n"
+            f"🌐 Язык: {'🇷🇺 ru' if ln == 'ru' else '🇬🇧 en'}\n📅 В боте с: {date}\n📦 Заказов: {cnt} · на {spent} ₽\n"
+            + '<a href="tg://user?id=%d">Открыть профиль в Telegram</a>' % i)
+    if ban:
+        when = time.strftime("%d.%m.%Y %H:%M", time.localtime(ban[1])) if ban[1] else "навсегда"
+        text += f"\n\n🚫 <b>В бане</b>: до {when}" + (f"\nПричина: {esc(ban[0])}" if ban[0] else "")
+    kb = [[("💬 Написать", f"reply:{i}"), ("📦 Заказы", f"user_orders:{i}")]]
+    if viewer in ADMINS: kb.append([("✅ Разбанить", f"unban:{i}") if ban else ("🚫 В ЧС", f"ban:{i}")])
+    kb.append([("🔙 К списку", f"ul:{page}")])
+    return text, ikb(kb)
+
+# ====================== АДМИНКА: ПРОМОКОДЫ ======================
+PROMO_CODE_RE = re.compile(r"[A-Z0-9А-ЯЁ_\-]{3,20}")
+PROMO_CODE_HINT = "🎟 Код промокода: 3–20 символов (буквы, цифры, «-» или «_», без пробелов), например SALE10\n\n/cancel — отмена"
+
+def _cbd(*parts):
+    """callback_data: у Telegram лимит 64 байта."""
+    s_ = ":".join(str(p) for p in parts)
+    return s_ if len(s_.encode()) <= 64 else "noop"
+
+def uses_label(u): return "∞" if u < 0 else ("0 (выключен)" if u == 0 else str(u))
+
+def promo_usage_map():
+    rows = q("SELECT promo, COUNT(*) FROM orders WHERE promo LIKE 'Промокод %' AND status!='cancel' GROUP BY promo")
+    return {p_[len("Промокод "):]: n_ for p_, n_ in rows}
+
+def promos_view():
+    ps = q("SELECT code,percent,uses FROM promos ORDER BY code LIMIT 40")
+    wel = setting("welcome_promo"); used = promo_usage_map()
+    lines, kb, row = [], [], []
+    for code, pct, uses in ps:
+        mark = "🎁 " if code == wel else ""
+        lines.append(f"{mark}<b>{esc(code)}</b> · -{pct}% · осталось: {uses_label(uses)} · заказов: {used.get(code, 0)}")
+        row.append((f"{mark}{code} · -{pct}%"[:40], _cbd("pm", "o", code)))
+        if len(row) == 2: kb.append(row); row = []
+    if row: kb.append(row)
+    text = "🎟 <b>Промокоды</b>\n\n" + ("\n".join(lines) if lines else "Пока нет ни одного промокода.")
+    if wel: text += f"\n\n🎁 Приветственный (получает каждый новый клиент): <b>{esc(wel)}</b>"
+    text += "\n\nНажмите на промокод: изменить скидку или лимит, сделать приветственным, удалить."
+    kb.append([("➕ Создать промокод", "pm:new")])
+    if wel: kb.append([("🎁 Отключить приветственный", "pm:wel0")])
+    kb.append([("🔙 Админ-панель", "menu_adm")])
+    return text, ikb(kb)
+
+def promo_card(code):
+    r = q("SELECT percent,uses FROM promos WHERE code=?", (code,))
+    if not r: return None, None
+    pct, uses = r[0]
+    n_, saved = q("SELECT COUNT(*), COALESCE(SUM(discount),0) FROM orders WHERE promo=? AND status!='cancel'", ("Промокод " + code,))[0]
+    is_wel = setting("welcome_promo") == code
+    text = (f"🎟 <b>{esc(code)}</b>\n\nСкидка: <b>{pct}%</b>\nОсталось использований: <b>{uses_label(uses)}</b>\n"
+            f"Применён в заказах: {n_} (скидок на {saved} ₽)\n🎁 Приветственный: {'да' if is_wel else 'нет'}")
+    kb = [[("✏️ Скидка %", _cbd("pm", "pct", code)), ("🔢 Использования", _cbd("pm", "uses", code))],
+          [("🎁 Снять приветственный" if is_wel else "🎁 Сделать приветственным", _cbd("pm", "wel", code))],
+          [("🗑 Удалить", _cbd("pm", "del", code))],
+          [("🔙 К промокодам", "pm:l")]]
+    return text, ikb(kb)
 
 def ask_lang(chat, uid):
     bot.send_message(chat, tr(uid, 'choose_lang'), reply_markup=ikb([[("🇷🇺 Русский", "set_lang_ru"), ("🇬🇧 English", "set_lang_en")]]))
@@ -1800,7 +1937,7 @@ def start(m):
 def set_language(c):
     uid, chat = c.from_user.id, c.message.chat.id
     lang = c.data.split("_")[2]
-    q("INSERT INTO users(id, lang) VALUES(?,?) ON CONFLICT (id) DO NOTHING", (uid, lang))
+    q("INSERT INTO users(id, lang, ts) VALUES(?,?,?) ON CONFLICT (id) DO NOTHING", (uid, lang, int(time.time())))
     q("UPDATE users SET lang=? WHERE id=?", (lang, uid))
     try: bot.answer_callback_query(c.id)
     except Exception: pass
@@ -2007,13 +2144,15 @@ def handle_state(m, st):
         return
 
     if s == "promo":
-        code = t.upper()
+        code = t.upper().replace(" ", "")
         p = q("SELECT percent,uses FROM promos WHERE code=?", (code,))
-        if not p or p[0][1] == 0: return done("❌ Промокод не найден" if lang=='ru' else "❌ Promo not found")
-        q("UPDATE users SET promo=? WHERE id=?", (code, uid))
-        bot.send_message(cid, f"✅ Промокод: -{p[0][0]}%" if lang=='ru' else f"✅ Promo: -{p[0][0]}%")
-        tx, kb = cart_view(uid); bot.send_message(cid, tx, reply_markup=kb, parse_mode="HTML")
         S.pop(uid, None)
+        if not p or p[0][1] == 0:
+            bot.send_message(cid, "❌ Промокод не найден или закончился" if lang=='ru' else "❌ Promo not found or expired")
+        else:
+            q("UPDATE users SET promo=? WHERE id=?", (code, uid))
+            bot.send_message(cid, f"✅ Промокод: -{p[0][0]}%" if lang=='ru' else f"✅ Promo: -{p[0][0]}%")
+        tx, kb = cart_view(uid); bot.send_message(cid, tx, reply_markup=kb, parse_mode="HTML")
 
     # ---------- ЗАКАЗ ПОД ЗАКАЗ: пошагово ----------
     elif s == "pre_photo":
@@ -2168,16 +2307,42 @@ def handle_state(m, st):
         log_action(uid, "product_add", f"{st['name']} — {st['price']} ₽")
         done("✅ Товар добавлен")
     elif s == "pr_code":
-        st.update(s="pr_pct", code=t.upper().replace(" ", "")); bot.send_message(cid, "Скидка % (1-90):")
+        code_ = t.upper().replace(" ", "")
+        if not PROMO_CODE_RE.fullmatch(code_):
+            return bot.send_message(cid, "Код: 3–20 символов — буквы, цифры, «-» или «_», без пробелов. Попробуйте ещё раз:")
+        st.update(s="pr_pct", code=code_); bot.send_message(cid, "Скидка % (1-90):")
     elif s == "pr_pct":
         if not isnum(t) or not 0 < int(t) <= 90: return bot.send_message(cid, "Число от 1 до 90")
-        st.update(s="pr_uses", pct=int(t)); bot.send_message(cid, "Кол-во использований (или - ):")
+        st.update(s="pr_uses", pct=int(t)); bot.send_message(cid, "Кол-во использований (или - без ограничений):")
     elif s == "pr_uses":
         uses = -1 if t == "-" else (int(t) if isnum(t) else None)
-        if uses is None: return bot.send_message(cid, "Число или -")
+        if uses is None or uses == 0: return bot.send_message(cid, "Число больше 0 или «-» (без ограничений)")
+        existed = bool(q("SELECT 1 FROM promos WHERE code=?", (st["code"],)))
         q("INSERT INTO promos(code,percent,uses) VALUES(?,?,?) ON CONFLICT (code) DO UPDATE SET percent=EXCLUDED.percent, uses=EXCLUDED.uses", (st["code"], st["pct"], uses))
-        log_action(uid, "promo_add", f"{st['code']} −{st['pct']}%")
-        done(f"✅ {st['code']} на {st['pct']}% создан")
+        log_action(uid, "promo_add", f"{st['code']} −{st['pct']}%" + (" (обновлён)" if existed else ""))
+        S.pop(uid, None)
+        bot.send_message(cid, f"✅ {st['code']} на {st['pct']}% " + ("обновлён" if existed else "создан"))
+        tx_, kb_ = promos_view(); bot.send_message(cid, tx_, parse_mode="HTML", reply_markup=kb_)
+    elif s == "pm_pct" and uid in ADMINS:
+        if not isnum(t) or not 0 < int(t) <= 90: return bot.send_message(cid, "Число от 1 до 90")
+        q("UPDATE promos SET percent=? WHERE code=?", (int(t), st["code"]))
+        log_action(uid, "promo_edit", f"{st['code']}: скидка {int(t)}%")
+        S.pop(uid, None)
+        tx_, kb_ = promo_card(st["code"])
+        if tx_: bot.send_message(cid, "✅ Скидка обновлена"); bot.send_message(cid, tx_, parse_mode="HTML", reply_markup=kb_)
+    elif s == "pm_uses" and uid in ADMINS:
+        uses = -1 if t == "-" else (int(t) if isnum(t) else None)
+        if uses is None: return bot.send_message(cid, "Число (0 — выключить) или «-» без ограничений")
+        q("UPDATE promos SET uses=? WHERE code=?", (uses, st["code"]))
+        log_action(uid, "promo_edit", f"{st['code']}: использований {uses_label(uses)}")
+        S.pop(uid, None)
+        tx_, kb_ = promo_card(st["code"])
+        if tx_: bot.send_message(cid, "✅ Лимит обновлён"); bot.send_message(cid, tx_, parse_mode="HTML", reply_markup=kb_)
+    elif s == "user_search" and can(uid, "users"):
+        qs = re.sub(r"[%_\\]", "", t.strip().lstrip("@"))[:40]
+        if not qs: return bot.send_message(cid, "Пришлите ID, @username или часть имени.")
+        USER_SEARCH[uid] = qs; S.pop(uid, None)
+        tx_, kb_ = users_view(uid, 0); bot.send_message(cid, tx_, parse_mode="HTML", reply_markup=kb_)
     elif s == "news":
         qi("INSERT INTO news(text,photo,ts) VALUES(?,?,?)", (t, photo, int(time.time())))
         log_action(uid, "news", t[:80])
@@ -2374,7 +2539,7 @@ def prod_sizes(sz):
     return [x.strip() for x in (sz or "").split(",") if x.strip()] or ["-"]
 
 def cart_count(uid):
-    return q("SELECT COALESCE(SUM(qty),0) FROM cart WHERE user_id=?", (uid,))[0][0]
+    return q("SELECT COALESCE(SUM(c.qty),0) FROM cart c JOIN products p ON p.id=c.product_id WHERE c.user_id=?", (uid,))[0][0]
 
 def prod_kb(uid, pid):
     lang = get_lang(uid)
@@ -2523,10 +2688,31 @@ def cb(c):
         oid = int(d[1])
         r = q("SELECT items, total FROM orders WHERE id=? AND user_id=? AND preorder=0", (oid, uid))
         if not r:
-            toast = "Нельзя повторить"
+            toast = "Нельзя повторить" if lang == 'ru' else "Can't repeat this order"
         else:
-            # Просто сообщаем, что нужно заново набрать — полноценный парсинг items сложный
-            bot.send_message(chat, f"🔄 Чтобы повторить заказ #{oid}, откройте каталог и добавьте товары заново.\n\nСостав прошлого заказа:\n{esc(r[0][0])}\n\nСумма была: {r[0][1]} ₽", parse_mode="HTML", reply_markup=ikb([[(tr(uid, 'cat_btn'), "menu_cat")]]))
+            old_items = q("SELECT product_id,size,qty FROM order_items WHERE order_id=?", (oid,))
+            if not old_items:   # у очень старых заказов нет записей о составе
+                bot.send_message(chat, f"🔄 Состав заказа #{oid} не сохранился — добавьте товары из каталога.\n\n{esc(r[0][0])}", parse_mode="HTML", reply_markup=ikb([[(tr(uid, 'cat_btn'), "menu_cat")]]))
+            else:
+                added, skipped = 0, []
+                for pid_, size_, qty_ in old_items:
+                    p_ = q("SELECT name,name_en,sizes FROM products WHERE id=?", (pid_,))
+                    if not p_ or size_ not in prod_sizes(p_[0][2]):
+                        skipped.append(esc(pname(pid_)) + sz_label(size_)); continue
+                    nm = esc(p_[0][0] if lang == 'ru' else (p_[0][1] or p_[0][0])) + sz_label(size_)
+                    lim = stock_of(pid_, size_)
+                    have = q("SELECT qty FROM cart WHERE user_id=? AND product_id=? AND size=?", (uid, pid_, size_))
+                    have = have[0][0] if have else 0
+                    n_add = qty_ if lim is None else max(0, min(qty_, lim - have))
+                    if n_add <= 0:
+                        skipped.append(nm); continue
+                    q("INSERT INTO cart(user_id,product_id,size,qty,ts) VALUES(?,?,?,?,?) ON CONFLICT(user_id,product_id,size) DO UPDATE SET qty=cart.qty+EXCLUDED.qty, ts=EXCLUDED.ts", (uid, pid_, size_, n_add, int(time.time())))
+                    added += n_add
+                    if n_add < qty_: skipped.append(nm + (f" (только {n_add} из {qty_})" if lang == 'ru' else f" (only {n_add} of {qty_})"))
+                head = f"🔄 Заказ #{oid}: добавлено в корзину {added} шт." if lang == 'ru' else f"🔄 Order #{oid}: {added} item(s) added to cart"
+                if skipped: head += ("\n⚠️ Нет в наличии / не полностью:\n• " if lang == 'ru' else "\n⚠️ Unavailable / partial:\n• ") + "\n• ".join(skipped)
+                tx, kb = cart_view(uid)
+                bot.send_message(chat, head + "\n\n" + tx, parse_mode="HTML", reply_markup=kb)
     elif a == "ask_order":
         oid = int(d[1])
         r = q("SELECT 1 FROM orders WHERE id=? AND user_id=?", (oid, uid))
@@ -2646,7 +2832,7 @@ def cb(c):
                 if dl > 0 and r_ and lim is not None and r_[0][0] + dl > lim:
                     toast = f"Доступно только {lim} шт." if lang=='ru' else f"Only {lim} available"
                 else:
-                    q("UPDATE cart SET qty=qty+? WHERE user_id=? AND product_id=? AND size=?", (dl, uid, pid, sz_))
+                    q("UPDATE cart SET qty=qty+?, ts=? WHERE user_id=? AND product_id=? AND size=?", (dl, int(time.time()), uid, pid, sz_))
         else:             # очень старые кнопки (с rowid) больше не работают — просто обновим корзину
             toast = "Корзина обновлена" if lang=='ru' else "Cart refreshed"
         q("DELETE FROM cart WHERE user_id=? AND qty<=0", (uid,))
@@ -2655,9 +2841,13 @@ def cb(c):
         q("DELETE FROM cart WHERE user_id=?", (uid,)); tx, kb = cart_view(uid); swap(c, tx, kb)
     elif a == "promo":
         S[uid] = {"s": "promo"}; bot.send_message(chat, "🎟 Введи промокод:" if lang=='ru' else "🎟 Enter promo:")
+    elif a == "unpromo":
+        q("UPDATE users SET promo=NULL WHERE id=?", (uid,)); tx, kb = cart_view(uid); swap(c, tx, kb)
     elif a == "checkout":
         if not cart_data(uid)["rows"]: toast = "Пусто!" if lang=='ru' else "Empty!"
-        else: finish_checkout(uid, chat, c.from_user.first_name)
+        else:
+            finish_checkout(uid, chat, c.from_user.first_name)
+            if cart_count(uid) == 0: dele(chat, c.message.message_id)   # заказ оформлен — старое сообщение корзины убираем
     elif a == "doc":
         if d[1] in ("terms", "agreement", "privacy"): swap(c, setting(f"{d[1]}_{lang}"), ikb([[(tr(uid, 'back_btn'), "menu_terms")]]))
     elif a == "ap" and can(uid, "apps"):
@@ -2845,22 +3035,8 @@ def cb(c):
                 [("Все активные", "of:active")]
             ]))
         elif x == "users":
-            total_u = q("SELECT COUNT(*) FROM users")[0][0]
-            us = q("SELECT id, name, username, lang, ts FROM users ORDER BY ts DESC LIMIT 30")
-            if not us:
-                bot.send_message(chat, "Нет пользователей")
-            else:
-                bot.send_message(chat, f"👥 <b>Пользователи</b> (всего {total_u}, показаны последние 30):", parse_mode="HTML")
-                for i, n, un, ln, ts in us:
-                    u_str = f"@{un}" if un else "—"
-                    flag = "🇷🇺" if ln == 'ru' else "🇬🇧"
-                    cnt_ord = q("SELECT COUNT(*) FROM orders WHERE user_id=?", (i,))[0][0]
-                    banned = "🚫" if is_banned(i) else ""
-                    date = time.strftime("%d.%m.%Y", time.localtime(ts)) if ts else "—"
-                    text = f"{flag}{banned} <b>{esc(n)}</b> | {esc(u_str)}\nID: <code>{i}</code> | Заказов: {cnt_ord} | {date}"
-                    bot.send_message(chat, text, parse_mode="HTML", reply_markup=ikb([
-                        [("💬 Написать", f"reply:{i}"), ("📦 Заказы", f"user_orders:{i}")],
-                    ] + ([[("🚫 В ЧС", f"ban:{i}") if not banned else ("✅ Разбан", f"unban:{i}")]] if uid in ADMINS else [])))
+            USER_SEARCH.pop(uid, None)
+            tx_, kb_ = users_view(uid, 0); swap(c, tx_, kb_)
         elif x == "reviews":
             rs = q("SELECT id,rating,text,name,status,photo FROM reviews ORDER BY id DESC LIMIT 10")
             if not rs: bot.send_message(chat, "Нет отзывов")
@@ -2885,10 +3061,8 @@ def cb(c):
             cs = q("SELECT id,name FROM categories")
             bot.send_message(chat, "Удалить:" if cs else "Пусто", reply_markup=ikb([[(n, f"dc:{i}")] for i, n in cs]))
         elif x == "promos":
-            ps = q("SELECT code,percent,uses FROM promos")
-            text = "🎟 Промокоды:\n" + ("\n".join(f"{c_} — {p}% — {'∞' if u < 0 else u}" for c_, p, u in ps) or "Пусто")
-            bot.send_message(chat, text, reply_markup=ikb([[(f"🗑 {c_}", f"dpr:{c_}")] for c_, _, _ in ps] + [[("➕ Создать", "adm:addpromo")]]))
-        elif x == "addpromo": S[uid] = {"s": "pr_code"}; bot.send_message(chat, "Код (напр. SALE10):")
+            tx_, kb_ = promos_view(); swap(c, tx_, kb_)
+        elif x == "addpromo": S[uid] = {"s": "pr_code"}; bot.send_message(chat, PROMO_CODE_HINT)
         elif x == "news": S[uid] = {"s": "news"}; bot.send_message(chat, "Текст новости (с фото уйдёт всем):")
         elif x == "txts":
             bot.send_message(chat, "Какой текст?", reply_markup=ikb([[("📦 Условия", "adm:txt:terms")], [("📄 Соглашение", "adm:txt:agreement")], [("🔒 Политика", "adm:txt:privacy")], [("🔙 Назад", "menu_adm")]]))
@@ -2963,6 +3137,53 @@ def cb(c):
                 log_action(uid, "backup", "бэкап базы · облако: " + cloud_[:60])
             except Exception as e:
                 toast = f"Ошибка: {str(e)[:150]}"
+    elif a == "ul" and can(uid, "users"):
+        x = d[1]
+        if x == "s":
+            S[uid] = {"s": "user_search"}
+            bot.send_message(chat, "🔍 Пришлите ID, @username или часть имени пользователя.\n\n/cancel — отмена")
+        else:
+            if x == "x": USER_SEARCH.pop(uid, None)
+            tx_, kb_ = users_view(uid, int(x) if x.isdigit() else 0); swap(c, tx_, kb_)
+    elif a == "uc" and can(uid, "users"):
+        tx_, kb_ = user_card(int(d[1]), uid, int(d[2]) if len(d) > 2 and d[2].isdigit() else 0)
+        if tx_: swap(c, tx_, kb_)
+        else: toast = "Пользователь не найден"
+    elif a == "pm" and uid in ADMINS:
+        x = d[1]; code = ":".join(d[2:])
+        has = bool(code) and bool(q("SELECT 1 FROM promos WHERE code=?", (code,)))
+        if x == "l":
+            tx_, kb_ = promos_view(); swap(c, tx_, kb_)
+        elif x == "new":
+            S[uid] = {"s": "pr_code"}; bot.send_message(chat, PROMO_CODE_HINT)
+        elif x == "wel0":
+            q("INSERT INTO settings VALUES('welcome_promo','') ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value")
+            log_action(uid, "welcome_promo", "отключён")
+            tx_, kb_ = promos_view(); swap(c, tx_, kb_); toast = "Приветственный отключён"
+        elif not has:
+            toast = "Промокод не найден"
+        elif x == "o":
+            tx_, kb_ = promo_card(code); swap(c, tx_, kb_)
+        elif x == "pct":
+            S[uid] = {"s": "pm_pct", "code": code}
+            bot.send_message(chat, f"✏️ {code}: новая скидка в % (1–90)\n\n/cancel — отмена")
+        elif x == "uses":
+            S[uid] = {"s": "pm_uses", "code": code}
+            bot.send_message(chat, f"🔢 {code}: сколько использований осталось?\nЧисло (0 — выключить промокод) или «-» без ограничений.\n\n/cancel — отмена")
+        elif x == "wel":
+            on = setting("welcome_promo") != code
+            q("INSERT INTO settings VALUES('welcome_promo',?) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value", (code if on else "",))
+            log_action(uid, "welcome_promo", code if on else "отключён")
+            tx_, kb_ = promo_card(code); swap(c, tx_, kb_)
+            toast = "🎁 Теперь приветственный" if on else "Снят с приветственного"
+        elif x == "del":
+            swap(c, f"🗑 Удалить промокод <b>{esc(code)}</b>?", ikb([[("🗑 Да, удалить", _cbd("pm", "delok", code)), ("❌ Нет", _cbd("pm", "o", code))]]))
+        elif x == "delok":
+            q("DELETE FROM promos WHERE code=?", (code,))
+            q("UPDATE users SET promo=NULL WHERE promo=?", (code,))
+            if setting("welcome_promo") == code: q("INSERT INTO settings VALUES('welcome_promo','') ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value")
+            log_action(uid, "promo_del", code)
+            tx_, kb_ = promos_view(); swap(c, tx_, kb_); toast = "🗑 Промокод удалён"
     elif a == "user_orders" and can(uid, "users", "orders"):
         uid_ = int(d[1])
         orders = q("SELECT id,total,status,preorder,items,manager_price,track FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid_,))
@@ -3151,7 +3372,7 @@ def cb(c):
             text_, kb_ = log_view(int(d[1])); swap(c, text_, kb_)
     elif a == "menu_sup":
         open_sup(chat, uid)
-    elif is_staff(uid) and uid not in ADMINS and a in ("ban", "bn", "unban", "adm", "mg", "dp", "dc", "pp", "apc", "dpr"):
+    elif is_staff(uid) and uid not in ADMINS and a in ("ban", "bn", "unban", "adm", "mg", "dp", "dc", "pp", "apc", "dpr", "pm"):
         toast = "🔒 Нет доступа — это может только админ"
     try: bot.answer_callback_query(c.id, toast)
     except Exception: pass
