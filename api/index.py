@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS collections(id SERIAL PRIMARY KEY, name TEXT, name_en
 CREATE TABLE IF NOT EXISTS collection_items(coll_id INTEGER, product_id INTEGER, PRIMARY KEY(coll_id, product_id));
 CREATE TABLE IF NOT EXISTS faq(id SERIAL PRIMARY KEY, q_ru TEXT, q_en TEXT, a_ru TEXT, a_en TEXT, keywords TEXT, ts BIGINT);
 CREATE TABLE IF NOT EXISTS managers(user_id BIGINT PRIMARY KEY, perms TEXT, added_by BIGINT, ts BIGINT);
+CREATE TABLE IF NOT EXISTS wishes(id SERIAL PRIMARY KEY, user_id BIGINT, text TEXT, ts BIGINT);
 
 DO $$
 BEGIN
@@ -759,7 +760,7 @@ def xl_parse(rows):
 
 def xl_apply(plan):
     """Записывает разобранный файл ОДНОЙ транзакцией: либо всё, либо ничего."""
-    stats = dict(created=0, updated=0, cats=0, newcols=0)
+    stats = dict(created=0, updated=0, cats=0, newcols=0, new_ids=[])
     restock, drops = [], []
     with lock:
         if db is None or db.closed: _connect()
@@ -795,7 +796,7 @@ def xl_apply(plan):
                     pid = ins("INSERT INTO products(cat_id,name,name_en,price,descr,descr_en,sizes,photo) VALUES(?,?,?,?,?,?,?,?)",
                                      (cid, p["name"], p["name_en"] or "", p["price"], p["descr"] or "", p["descr_en"] or "",
                                       p["sizes"] or "-", p["photo"] or None))
-                    prods[key] = pid; stats["created"] += 1
+                    prods[key] = pid; stats["created"] += 1; stats["new_ids"].append(pid)
                 if p["stock"] is not None:
                     old = dict(ex("SELECT size,qty FROM stock WHERE product_id=?", (pid,)).fetchall())
                     ex("DELETE FROM stock WHERE product_id=?", (pid,))
@@ -1350,6 +1351,44 @@ def restore_stage(uid, chat, data, src):
                      + "\n\n⚠️ Эти таблицы будут <b>полностью заменены</b> данными из файла. Перед заменой я пришлю копию текущей базы.\nВосстановить?",
                      parse_mode="HTML", reply_markup=ikb([[("♻️ Восстановить", "rs:go"), ("❌ Отмена", "rs:no")]]))
 
+# ====================== «СООБЩИТЕ, КОГДА ПОЯВИТСЯ» ======================
+WISH_PENDING = {}   # uid -> текст последнего поиска без результата
+WISH_MAX = 5        # сколько ожиданий может быть у одного клиента
+
+def wish_match(wish, hay):
+    """Все слова пожелания (по основе слова) должны встретиться в названии товара/категории."""
+    words = [w for w in re.split(r"\W+", _fold(wish)) if len(w) >= 3]
+    if not words: return False
+    h = _fold(hay)
+    return all(w[:max(3, len(w) - 2)] in h for w in words)
+
+def notify_wishes(pids):
+    wishes = q("SELECT id,user_id,text FROM wishes")
+    if not wishes: return
+    for pid in pids:
+        p = q("SELECT p.name,p.name_en,p.price,c.name,c.name_en FROM products p LEFT JOIN categories c ON c.id=p.cat_id WHERE p.id=?", (pid,))
+        if not p: continue
+        n_ru, n_en, price, c_ru, c_en = p[0]
+        hay = " ".join(x or "" for x in (n_ru, n_en, c_ru, c_en))
+        sent_to = set()
+        for wid, wuid, wtext in wishes:
+            if wuid in sent_to or not wish_match(wtext, hay): continue
+            q("DELETE FROM wishes WHERE id=?", (wid,))
+            if is_banned(wuid): continue
+            sent_to.add(wuid)
+            ru = get_lang(wuid) == 'ru'
+            try:
+                bot.send_message(wuid, (f"🔔 Появилось то, что вы ждали: <b>{esc(n_ru)}</b> — {price} ₽" if ru else f"🔔 What you were waiting for is here: <b>{esc(n_en or n_ru)}</b> — {price} ₽"),
+                                 parse_mode="HTML", reply_markup=ikb([[("🛍 Открыть" if ru else "🛍 Open", f"prod:{pid}")]]))
+            except Exception: pass
+            time.sleep(0.05)
+
+def notify_wishes_bg(pids):
+    def job():
+        try: notify_wishes(pids)
+        except Exception: traceback.print_exc()
+    threading.Thread(target=job, daemon=True).start()
+
 def broadcast_bg(m, admin_chat):
     def job():
         n = broadcast(m, 'ru') + broadcast(m, 'en')
@@ -1549,9 +1588,10 @@ def open_pre(chat, uid):
                 "📸 <b>Step 1.</b> Send a photo of the item\n\n/cancel — cancel")
     bot.send_message(chat, text, parse_mode="HTML", reply_markup=back_kb(uid))
 
-BOT_VERSION = "1.3.0"
+BOT_VERSION = "1.4.0"
 CHANGELOG = {
-    "1.3.0": ["Админка: отдельная вкладка «Промокоды» (создание, скидка, лимит, приветственный, удаление, статистика)",
+    "1.4.0": ["Поиск: если ничего не найдено — кнопка «🔔 Сообщить, когда появится», бот напишет, когда добавят подходящий товар"],
+    "1.4.0": ["Админка: отдельная вкладка «Промокоды» (создание, скидка, лимит, приветственный, удаление, статистика)",
               "Пользователи: ID и @username в списке, карточка, поиск, листание",
               "Корзина: проверка остатков и наличия, убрать промокод, рабочий «Повторить заказ», итог после оформления"],
     "1.2.0": ["Диалог с менеджером: обращения с номерами, история переписки, закрытие",
@@ -1580,7 +1620,6 @@ def open_prof(chat, uid):
     orders = q("SELECT id,total,status,preorder,payment_proof,items,track FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,))
     text = f"👤 <b>{'Профиль' if lang=='ru' else 'Profile'}</b>\n"
     text += f"{'Имя' if lang=='ru' else 'Name'}: {esc(u[0][0])}\n"
-    text += f"ID: <code>{uid}</code>\n"
     text += f"🤖 {'Версия бота' if lang=='ru' else 'Bot version'}: v{BOT_VERSION}\n"
     if u[0][1]: text += f"{'Промокод' if lang=='ru' else 'Promo'}: {esc(u[0][1])}\n"
     if u[0][2]: text += f"{'Бонусов' if lang=='ru' else 'Bonuses'}: {u[0][2]}\n"
@@ -2078,7 +2117,9 @@ def handle_state(m, st):
         rows = q("SELECT id, name, name_en, price FROM products WHERE name ILIKE ? OR name_en ILIKE ? LIMIT 15", (like, like))
         S.pop(uid, None)
         if not rows:
-            bot.send_message(cid, "Ничего не найдено 🙈" if lang=='ru' else "Nothing found 🙈", reply_markup=back_kb(uid))
+            WISH_PENDING[uid] = t[:80]
+            bot.send_message(cid, "Ничего не найдено 🙈\n\nМогу сообщить вам, когда такая вещь появится в каталоге." if lang=='ru' else "Nothing found 🙈\n\nI can let you know when it appears in the catalog.",
+                             reply_markup=ikb([[("🔔 Сообщить, когда появится" if lang=='ru' else "🔔 Notify me", "wish")], [(tr(uid, 'back_btn'), "menu_back")]]))
             return
         kb_rows = []
         for pid, n_ru, n_en, price in rows:
@@ -2303,9 +2344,10 @@ def handle_state(m, st):
     elif s == "p_sizes": st.update(s="p_descr", sizes=t.replace(" ", "")); bot.send_message(cid, "Описание:")
     elif s == "p_descr": st.update(s="p_photo", descr=t); bot.send_message(cid, "Фото (или - ):")
     elif s == "p_photo":
-        qi("INSERT INTO products(cat_id,name,price,descr,sizes,photo) VALUES(?,?,?,?,?,?)", (st["cat"], st["name"], st["price"], st["descr"], st["sizes"] or "-", photo))
+        _newp = qi("INSERT INTO products(cat_id,name,price,descr,sizes,photo) VALUES(?,?,?,?,?,?)", (st["cat"], st["name"], st["price"], st["descr"], st["sizes"] or "-", photo))
         log_action(uid, "product_add", f"{st['name']} — {st['price']} ₽")
         done("✅ Товар добавлен")
+        notify_wishes_bg([_newp])
     elif s == "pr_code":
         code_ = t.upper().replace(" ", "")
         if not PROMO_CODE_RE.fullmatch(code_):
@@ -2713,6 +2755,19 @@ def cb(c):
                 if skipped: head += ("\n⚠️ Нет в наличии / не полностью:\n• " if lang == 'ru' else "\n⚠️ Unavailable / partial:\n• ") + "\n• ".join(skipped)
                 tx, kb = cart_view(uid)
                 bot.send_message(chat, head + "\n\n" + tx, parse_mode="HTML", reply_markup=kb)
+    elif a == "wish":
+        w = WISH_PENDING.pop(uid, None)
+        if not w:
+            toast = "Устарело — повторите поиск" if lang == 'ru' else "Expired — please search again"
+        elif q("SELECT 1 FROM wishes WHERE user_id=? AND LOWER(text)=?", (uid, w.lower())):
+            toast = "Уже в ожидании" if lang == 'ru' else "Already waiting"
+        elif q("SELECT COUNT(*) FROM wishes WHERE user_id=?", (uid,))[0][0] >= WISH_MAX:
+            toast = f"Можно ждать не более {WISH_MAX} вещей" if lang == 'ru' else f"Up to {WISH_MAX} items at a time"
+        else:
+            q("INSERT INTO wishes(user_id,text,ts) VALUES(?,?,?)", (uid, w, int(time.time())))
+            toast = "🔔 Сообщим, когда появится" if lang == 'ru' else "🔔 We'll let you know"
+            try: bot.edit_message_reply_markup(chat, c.message.message_id, reply_markup=ikb([[(tr(uid, 'back_btn'), "menu_back")]]))
+            except Exception: pass
     elif a == "ask_order":
         oid = int(d[1])
         r = q("SELECT 1 FROM orders WHERE id=? AND user_id=?", (oid, uid))
@@ -3354,6 +3409,7 @@ def cb(c):
         else:
             try:
                 r_ = xl_apply(p_["plan"])
+                notify_wishes_bg(r_["new_ids"])
                 log_action(uid, "excel", f"{p_['file']}: создано {r_['created']}, обновлено {r_['updated']}, "
                                          f"новых категорий {r_['cats']}, строк с ошибками пропущено {p_['errors']}")
                 bot.send_message(chat, f"✅ Готово!\n➕ Создано товаров: {r_['created']}\n✏️ Обновлено: {r_['updated']}"
