@@ -849,7 +849,14 @@ def guard_cb(fn):
                     auto_ban_flood(uid, c.from_user.first_name)
                     bot.answer_callback_query(c.id, "🚫"); return
             fn(c)
-        except Exception:
+        except Exception as e1:
+            try:
+                if isinstance(e1, (psycopg2.InterfaceError, psycopg2.OperationalError)):
+                    with lock:
+                        _connect()
+                    return fn(c)
+            except Exception:
+                pass
             traceback.print_exc()
             try: bot.answer_callback_query(c.id, "⚠️ Ошибка, попробуйте ещё раз")
             except Exception: pass
@@ -858,11 +865,22 @@ def guard_cb(fn):
 
 def guard_msg(fn):
     def w(m):
-        try: fn(m)
-        except Exception:
+        try:
+            fn(m)
+        except Exception as e1:
+            # частый случай на Neon: база «уснула» — одно переподключение и повтор
+            try:
+                if isinstance(e1, (psycopg2.InterfaceError, psycopg2.OperationalError)):
+                    with lock:
+                        _connect()
+                    return fn(m)
+            except Exception:
+                pass
             traceback.print_exc()
-            try: bot.send_message(m.chat.id, "⚠️ Что-то пошло не так, попробуйте ещё раз.")
-            except Exception: pass
+            try:
+                bot.send_message(m.chat.id, "⚠️ Что-то пошло не так, попробуйте ещё раз.")
+            except Exception:
+                pass
     w.__name__ = fn.__name__
     return w
 
@@ -1501,8 +1519,10 @@ def open_pre(chat, uid):
                 "📸 <b>Step 1.</b> Send a photo of the item\n\n/cancel — cancel")
     bot.send_message(chat, text, parse_mode="HTML", reply_markup=back_kb(uid))
 
-BOT_VERSION = "1.7.0"
+BOT_VERSION = "1.7.1"
 CHANGELOG = {
+    "1.7.1": ["Старт устойчивее к 409 Conflict (два инстанса на Render)",
+              "При «уснувшей» базе Neon — одно авто-переподключение и повтор действия"],
     "1.7.0": ["Меню проще: 6 разделов вместо 12",
               "Отдельный раздел «📦 Заказы» со статусом и трек-номером",
               "«ℹ️ Ещё» и «🆘 Помощь» — связанные функции собраны вместе"],
@@ -3493,7 +3513,39 @@ def _keepalive():
 if __name__ == "__main__":
     print(f"{SHOP}: бот запущен (Polling Mode)")
     threading.Thread(target=_keepalive, daemon=True).start()
-    announce_version()
-    try: bot.remove_webhook()
-    except Exception: pass
-    bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
+    try:
+        announce_version()
+    except Exception:
+        traceback.print_exc()
+    # Снимаем webhook и ждём, пока умрёт старый инстанс (Render zero-downtime / 409 Conflict)
+    for _try in range(8):
+        try:
+            bot.remove_webhook()
+            bot.get_updates(offset=-1, timeout=1)  # «забрать» очередь, чтобы не было чужого offset
+            break
+        except Exception as e:
+            msg = str(e)
+            if "409" in msg or "Conflict" in msg:
+                print(f"[BOT] 409 Conflict — ждём освобождения getUpdates ({_try + 1}/8): {e}")
+                time.sleep(3 + _try * 2)
+                continue
+            print(f"[BOT] remove_webhook/get_updates: {e}")
+            time.sleep(2)
+            break
+    while True:
+        try:
+            bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
+            break
+        except Exception as e:
+            msg = str(e)
+            if "409" in msg or "Conflict" in msg:
+                print(f"[BOT] polling 409 — повтор через 5с: {e}")
+                time.sleep(5)
+                try:
+                    bot.remove_webhook()
+                except Exception:
+                    pass
+                continue
+            traceback.print_exc()
+            print("[BOT] polling упал, перезапуск через 5с")
+            time.sleep(5)
