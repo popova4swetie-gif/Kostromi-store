@@ -204,175 +204,47 @@ LANG = {
         'welcome': "👋 Добро пожаловать в <b>{shop}</b>!\n\nПеред началом работы, пожалуйста, ознакомьтесь с нашими правилами.",
         'terms_btn': "📄 Условия и правила", 'accept_btn': "✅ Я согласен",
         'main_menu': ("🏠 <b>{shop}</b>\n━━━━━━━━━━━━━━\n"
-                      "🛍 <b>Каталог</b> — готовая одежда\n"
-                      "🧵 <b>Под заказ</b> — найдём вещь по фото\n"
-                      "🛒 <b>Корзина</b> — ваши покупки\n"
-                      "🎁 <b>Друзья и скидки</b> — бонусы за приглашения\n"
-                      "⭐ <b>Отзывы</b> · 📰 <b>Новости</b>\n"
-                      "🆘 <b>Поддержка</b> — ответим на вопросы\n"
-                      "━━━━━━━━━━━━━━\nВыберите раздел кнопками внизу 👇"),
-        'cat_btn': "🛍 Каталог", 'cart_btn': "🛒 Корзина", 'pre_btn': "🧵 Под заказ", 'prof_btn': "👤 Профиль",
-        'rev_btn': "⭐ Отзывы", 'news_btn': "📰 Новости", 'ref_btn': "🎁 Друзья и скидки", 'job_btn': "💼 Стать менеджером",
-        'terms_doc_btn': "📜 Документы", 'sup_btn': "🆘 Поддержка", 'adm_btn': "⚙️ Админ-панель", 'mgr_btn': "🧑‍💼 Панель менеджера", 'back_btn': "🔙 В меню",
+                      "🛍 <b>Каталог</b> — товары и поиск\n"
+                      "🛒 <b>Корзина</b> — оформить покупку\n"
+                      "📦 <b>Заказы</b> — статус и трек-номер\n"
+                      "👤 <b>Профиль</b> — бонусы и скидки\n"
+                      "ℹ️ <b>Ещё</b> — под заказ, избранное\n"
+                      "🆘 <b>Помощь</b> — поддержка и FAQ\n"
+                      "━━━━━━━━━━━━━━\nВыберите раздел 👇"),
+        'cat_btn': "🛍 Каталог", 'cart_btn': "🛒 Корзина", 'orders_btn': "📦 Заказы", 'prof_btn': "👤 Профиль",
+        'more_btn': "ℹ️ Ещё", 'help_btn': "🆘 Помощь",
+        'pre_btn': "🧵 Под заказ", 'rev_btn': "⭐ Отзывы", 'news_btn': "📰 Новости",
+        'ref_btn': "🎁 Друзья и скидки", 'job_btn': "💼 Стать менеджером",
+        'terms_doc_btn': "📜 Документы", 'sup_btn': "🆘 Поддержка",
+        'adm_btn': "⚙️ Админ-панель", 'mgr_btn': "🧑‍💼 Панель менеджера", 'back_btn': "🔙 В меню",
         'fav_btn': "❤️ Избранное", 'search_btn': "🔍 Поиск",
         'maint_text': "🛠 <b>Ведутся технические работы.</b>\n\nБот временно недоступен. Пожалуйста, зайдите позже.",
         'choose_lang': "🌐 Please select your language / Пожалуйста, выберите язык:",
-        'need_menu': "Выбери раздел кнопками внизу 👇"
+        'need_menu': "Выберите раздел кнопками внизу 👇"
     },
     'en': {
         'welcome': "👋 Welcome to <b>{shop}</b>!\n\nBefore you start, please read our rules.",
         'terms_btn': "📄 Terms & Conditions", 'accept_btn': "✅ I agree",
         'main_menu': ("🏠 <b>{shop}</b>\n━━━━━━━━━━━━━━\n"
-                      "🛍 <b>Catalog</b> — ready-made clothes\n"
-                      "🧵 <b>Custom Order</b> — we'll find an item by photo\n"
-                      "🛒 <b>Cart</b> — your purchases\n"
-                      "🎁 <b>Friends & Discounts</b> — invite bonuses\n"
-                      "⭐ <b>Reviews</b> · 📰 <b>News</b>\n"
-                      "🆘 <b>Support</b> — we'll answer your questions\n"
-                      "━━━━━━━━━━━━━━\nChoose a section with the buttons below 👇"),
-        'cat_btn': "🛍 Catalog", 'cart_btn': "🛒 Cart", 'pre_btn': "🧵 Custom Order", 'prof_btn': "👤 Profile",
-        'rev_btn': "⭐ Reviews", 'news_btn': "📰 News", 'ref_btn': "🎁 Friends & Discounts", 'job_btn': "💼 Become a Manager",
-        'terms_doc_btn': "📜 Documents", 'sup_btn': "🆘 Support", 'adm_btn': "⚙️ Admin Panel", 'mgr_btn': "🧑‍💼 Manager Panel", 'back_btn': "🔙 Menu",
+                      "🛍 <b>Catalog</b> — products & search\n"
+                      "🛒 <b>Cart</b> — checkout\n"
+                      "📦 <b>Orders</b> — status & tracking\n"
+                      "👤 <b>Profile</b> — bonuses & discounts\n"
+                      "ℹ️ <b>More</b> — custom order, favorites\n"
+                      "🆘 <b>Help</b> — support & FAQ\n"
+                      "━━━━━━━━━━━━━━\nChoose a section 👇"),
+        'cat_btn': "🛍 Catalog", 'cart_btn': "🛒 Cart", 'orders_btn': "📦 Orders", 'prof_btn': "👤 Profile",
+        'more_btn': "ℹ️ More", 'help_btn': "🆘 Help",
+        'pre_btn': "🧵 Custom Order", 'rev_btn': "⭐ Reviews", 'news_btn': "📰 News",
+        'ref_btn': "🎁 Friends & Discounts", 'job_btn': "💼 Become a Manager",
+        'terms_doc_btn': "📜 Documents", 'sup_btn': "🆘 Support",
+        'adm_btn': "⚙️ Admin Panel", 'mgr_btn': "🧑‍💼 Manager Panel", 'back_btn': "🔙 Menu",
         'fav_btn': "❤️ Favorites", 'search_btn': "🔍 Search",
         'maint_text': "🛠 <b>Under Maintenance.</b>\n\nBot is temporarily unavailable. Please try again later.",
         'choose_lang': "🌐 Please select your language / Пожалуйста, выберите язык:",
         'need_menu': "Choose a section with the buttons below 👇"
     }
 }
-
-# --- ЮРИДИЧЕСКИЕ ТЕКСТЫ (152-ФЗ и GDPR) ---
-TERMS_RU = """📦 <b>Условия заказа и доставки</b>
-
-1. Оформляя заказ в боте, вы соглашаетесь с настоящими условиями.
-2. Товар резервируется только после подтверждения менеджером и полной оплаты.
-3. Сроки, стоимость и способ доставки согласовываются индивидуально с менеджером.
-4. Возврат и обмен — в соответствии с Законом РФ «О защите прав потребителей».
-5. Магазин не несёт ответственности за задержки службы доставки."""
-TERMS_EN = """📦 <b>Terms of Order and Delivery</b>
-
-1. By placing an order in the bot, you agree to these terms.
-2. The item is reserved only after manager confirmation and full payment.
-3. Delivery times, cost and method are agreed individually with the manager.
-4. Returns and exchanges are carried out in accordance with Consumer Protection Law.
-5. The store is not responsible for delays of the delivery service."""
-
-AGREEMENT_RU = """📄 <b>Пользовательское соглашение</b>
-
-1. Бот принадлежит магазину Kostromi store.
-2. Используя бота, вы подтверждаете, что вам исполнилось 18 лет и вы ознакомились с условиями и политикой конфиденциальности.
-3. Запрещается использовать бота для спама, мошенничества, нарушения законодательства или прав других лиц.
-4. Магазин вправе изменять условия, публикуя новую версию в боте. Продолжение использования означает согласие с изменениями.
-5. Все споры решаются путём переговоров, а при невозможности — в соответствии с законодательством РФ."""
-AGREEMENT_EN = """📄 <b>User Agreement</b>
-
-1. The bot belongs to Kostromi store.
-2. By using the bot, you confirm that you are 18+ and familiar with the terms and privacy policy.
-3. It is prohibited to use the bot for spam, fraud, or violation of the law or rights of others.
-4. The store may change the terms by publishing a new version in the bot. Continued use means acceptance.
-5. Disputes are resolved through negotiations, or according to applicable law."""
-
-PRIVACY_RU = """🔒 <b>Политика конфиденциальности и защита данных</b>
-
-<b>1. Какие данные мы собираем:</b>
-- Ваш Telegram ID, имя и username.
-- Номер телефона и адрес доставки (только при оформлении заказа).
-- Текст ваших обращений в поддержку и отзывов.
-
-<b>2. Зачем мы их собираем:</b>
-- Для оформления, оплаты и доставки заказов.
-- Для связи с вами по вопросам заказа.
-- Для улучшения качества обслуживания.
-
-<b>3. Кому мы передаем данные:</b>
-- Строго для доставки (курьерским службам/Почте России).
-- Мы НЕ продаем, НЕ передаем и НЕ сливаем ваши данные третьим лицам в маркетинговых целях.
-
-<b>4. Как мы защищаем данные от слива:</b>
-- Доступ к базе данных есть только у администраторов магазина.
-- Все соединения с ботом защищены протоколом HTTPS (SSL/TLS).
-- Мы не храним данные банковских карт.
-- В случае утечки мы обязуемся уведомить вас в течение 24 часов.
-
-<b>5. Ваши права:</b>
-- Вы можете запросить удаление ваших данных, написав в поддержку.
-- Вы можете отозвать согласие на обработку в любой момент.
-
-Пользуясь ботом, вы даете согласие на обработку ваших данных в указанных целях."""
-PRIVACY_EN = """🔒 <b>Privacy Policy and Data Protection</b>
-
-<b>1. What data we collect:</b>
-- Your Telegram ID, name, and username.
-- Phone number and delivery address (only when placing an order).
-- The text of your support requests and reviews.
-
-<b>2. Why we collect it:</b>
-- To process, pay for, and deliver orders.
-- To contact you regarding your order.
-- To improve the quality of service.
-
-<b>3. Who we share data with:</b>
-- Strictly for delivery (courier services/Post).
-- We do NOT sell, share, or leak your data to third parties for marketing purposes.
-
-<b>4. How we protect data from leaks:</b>
-- Only store administrators have access to the database.
-- All connections to the bot are secured with HTTPS (SSL/TLS).
-- We do not store bank card data.
-- In case of a leak, we are obliged to notify you within 24 hours.
-
-<b>5. Your rights:</b>
-- You can request the deletion of your data by contacting support.
-- You can withdraw consent to processing at any time.
-
-By using the bot, you consent to the processing of your data for the purposes stated above."""
-
-for k, v in {"terms_ru": TERMS_RU, "terms_en": TERMS_EN, "agreement_ru": AGREEMENT_RU, "agreement_en": AGREEMENT_EN, "privacy_ru": PRIVACY_RU, "privacy_en": PRIVACY_EN, "hiring": "1", "maintenance": "0", "faq_auto": "1"}.items():
-    q("INSERT INTO settings VALUES(?,?) ON CONFLICT (key) DO NOTHING", (k, v))
-
-# Стартовые подборки (один раз) — переименовываются/удаляются в админке
-if not q("SELECT 1 FROM settings WHERE key='seed_collections'"):
-    for _n, _ne in [("🆕 Новинки", "🆕 New arrivals"), ("🔥 Хиты", "🔥 Bestsellers"), ("💸 Скидки", "💸 Sale")]:
-        q("INSERT INTO collections(name,name_en) VALUES(?,?)", (_n, _ne))
-    q("INSERT INTO settings VALUES('seed_collections','1') ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value")
-
-# Стартовые автоответы (один раз): тексты взяты из логики самого бота и из «Условий»; правятся в админке
-if not q("SELECT 1 FROM settings WHERE key='seed_faq'"):
-    _now = int(time.time())
-    for _row in [
-        ("Как оплатить заказ?", "How do I pay for an order?", "оплат, реквизит, карт, перевод, чек",
-         "После оформления менеджер подтверждает заказ и присылает реквизиты прямо в этот чат. Оплатите и отправьте чек (фото или PDF) в разделе «Профиль» — кнопка «📎 Чек» у заказа.",
-         "After you place an order, a manager confirms it and sends payment details to this chat. Pay and send the receipt (photo or PDF) in the Profile section — the \"📎 Check\" button next to the order."),
-        ("Сроки и стоимость доставки", "Delivery time and cost", "достав, срок, курьер, почт",
-         "Сроки, стоимость и способ доставки согласуются индивидуально с менеджером после подтверждения заказа.",
-         "Delivery time, cost and method are agreed individually with the manager after the order is confirmed."),
-        ("Как отследить заказ?", "How can I track my order?", "трек, отследить, где заказ, где мой, посылк",
-         "Когда заказ будет отправлен, бот пришлёт одним сообщением статус и трек-номер. Статусы и трек всегда видны в разделе «Профиль».",
-         "When your order ships, the bot sends the status and tracking number in one message. You can always see them in the Profile section."),
-        ("Как заказать вещь, которой нет в каталоге?", "How do I order an item that is not in the catalog?", "под заказ, нет в каталоге, найти вещь",
-         "Откройте «🧵 Под заказ»: отправьте фото, название, размер и бюджет — менеджер свяжется с вами.",
-         "Open \"🧵 Custom Order\": send a photo, name, size and budget — a manager will contact you."),
-        ("Возврат и обмен", "Returns and exchanges", "возврат, вернуть, обмен",
-         "Возврат и обмен проходят в соответствии с Законом РФ «О защите прав потребителей». Подробности — «📜 Документы» → «📦 Условия».",
-         "Returns and exchanges follow the Consumer Protection Law. Details: \"📜 Documents\" → \"📦 Terms\"."),
-        ("Как применить промокод?", "How do I use a promo code?", "промокод, промо, скидк, купон",
-         "Откройте «🛒 Корзина», нажмите «🎟 Промокод» и введите код — скидка применится к сумме заказа.",
-         "Open \"🛒 Cart\", tap \"🎟 Promo\" and enter the code — the discount is applied to your order total."),
-    ]:
-        q("INSERT INTO faq(q_ru,q_en,keywords,a_ru,a_en,ts) VALUES(?,?,?,?,?,?)", (_row[0], _row[1], _row[2], _row[3], _row[4], _now))
-    q("INSERT INTO settings VALUES('seed_faq','1') ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value")
-
-def setting(k):
-    r = q("SELECT value FROM settings WHERE key=?", (k,))
-    return r[0][0] if r else ""
-
-def get_lang(uid):
-    r = q("SELECT lang FROM users WHERE id=?", (uid,))
-    return (r[0][0] or 'ru') if r else 'ru'
-
-def tr(uid, key, **kwargs):
-    lang = get_lang(uid)
-    text = LANG.get(lang, LANG['ru']).get(key, key)
-    return text.format(shop=SHOP, **kwargs)
 
 STAT = {"new": "🆕 Новый", "conf": "✅ Подтверждён", "paid": "💳 Оплачен", "ship": "🚚 Отправлен", "done": "📦 Выполнен", "cancel": "❌ Отменён"}
 STAT_EN = {"new": "🆕 New", "conf": "✅ Confirmed", "paid": "💳 Paid", "ship": "🚚 Shipped", "done": "📦 Completed", "cancel": "❌ Cancelled"}
@@ -1440,9 +1312,14 @@ def send_cats(chat, uid):
     for i, n_ru, n_en in cats:
         name = n_ru if lang == 'ru' else (n_en or n_ru)
         rows.append([(name, f"cat:{i}")])
+    rows.append([
+        ("🔍 " + ("Поиск" if lang == 'ru' else "Search"), "menu_search"),
+        ("❤️ " + ("Избранное" if lang == 'ru' else "Favorites"), "menu_fav"),
+    ])
+    rows.append([("🧵 " + ("Под заказ" if lang == 'ru' else "Custom order"), "menu_pre")])
     rows.append([(tr(uid, 'back_btn'), "menu_back")])
-    if lang == 'ru': head = "🛍 <b>Каталог</b>\nВыбери подборку или категорию:" if cols else "🛍 <b>Каталог</b>\nВыбери категорию:"
-    else: head = "🛍 <b>Catalog</b>\nChoose a collection or category:" if cols else "🛍 <b>Catalog</b>\nChoose category:"
+    if lang == 'ru': head = "🛍 <b>Каталог</b>\nПодборка или категория:" if cols else "🛍 <b>Каталог</b>\nВыберите категорию:"
+    else: head = "🛍 <b>Catalog</b>\nCollection or category:" if cols else "🛍 <b>Catalog</b>\nChoose a category:"
     bot.send_message(chat, head, parse_mode="HTML", reply_markup=ikb(rows))
 
 def cart_data(uid):
@@ -1581,7 +1458,7 @@ def _finish_checkout(uid, chat, name):
     summary = esc(items) + "\n\n" + (f"🎟 {esc(d['label'])}: -{d['disc']} ₽\n" if d["disc"] else "") + f"💰 <b>{'Итого' if lang == 'ru' else 'Total'}: {d['total']} ₽</b>"
     bot.send_message(chat, (f"✅ <b>Заказ #{oid} оформлен!</b>\n\n{summary}\n\nМенеджер скоро свяжется с вами 💛" if lang == 'ru'
                             else f"✅ <b>Order #{oid} placed!</b>\n\n{summary}\n\nA manager will contact you soon 💛"),
-                     parse_mode="HTML", reply_markup=ikb([[("👤 Профиль" if lang == 'ru' else "👤 Profile", "menu_prof")], [(tr(uid, 'back_btn'), "menu_back")]]))
+                     parse_mode="HTML", reply_markup=ikb([[("📦 " + ("Мои заказы" if lang == 'ru' else "My orders"), "menu_orders")], [(tr(uid, 'back_btn'), "menu_back")]]))
     t, kb = order_card(oid); notify_admins(t, kb, perm="orders")
 
 # ====================== ГЛАВНОЕ МЕНЮ (кнопки внизу) ======================
@@ -1589,11 +1466,8 @@ def main_kb(uid):
     kb = T.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     B = lambda k: T.KeyboardButton(tr(uid, k))
     kb.row(B('cat_btn'), B('cart_btn'))
-    kb.row(B('pre_btn'), B('prof_btn'))
-    kb.row(B('fav_btn'), B('search_btn'))
-    kb.row(B('rev_btn'), B('news_btn'))
-    kb.row(B('ref_btn'), B('job_btn'))
-    kb.row(B('terms_doc_btn'), B('sup_btn'))
+    kb.row(B('orders_btn'), B('prof_btn'))
+    kb.row(B('more_btn'), B('help_btn'))
     if uid in ADMINS: kb.row(B('adm_btn'))
     elif mgr_perms(uid) is not None: kb.row(B('mgr_btn'))
     return kb
@@ -1627,8 +1501,11 @@ def open_pre(chat, uid):
                 "📸 <b>Step 1.</b> Send a photo of the item\n\n/cancel — cancel")
     bot.send_message(chat, text, parse_mode="HTML", reply_markup=back_kb(uid))
 
-BOT_VERSION = "1.6.0"
+BOT_VERSION = "1.7.0"
 CHANGELOG = {
+    "1.7.0": ["Меню проще: 6 разделов вместо 12",
+              "Отдельный раздел «📦 Заказы» со статусом и трек-номером",
+              "«ℹ️ Ещё» и «🆘 Помощь» — связанные функции собраны вместе"],
     "1.6.0": ["Исправлена ошибка в карточке заказа (статус / длинный состав / HTML в caption)",
               "Версия бота и changelog — только админам, у клиентов в профиле не показывается",
               "Безопасная обрезка HTML при уведомлениях с фото"],
@@ -1657,43 +1534,118 @@ def announce_version():
     except Exception:
         traceback.print_exc()
 
+def open_orders(chat, uid):
+    """Отдельный раздел: все заказы клиента со статусом и трек-номером."""
+    lang = get_lang(uid)
+    ru = lang == 'ru'
+    orders = q("""SELECT id,total,status,preorder,payment_proof,items,track,manager_price,ts
+                  FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 15""", (uid,))
+    if not orders:
+        bot.send_message(chat,
+            "📦 <b>Заказы</b>\n\nПока пусто.\nСоберите корзину и оформите покупку 🛍" if ru else
+            "📦 <b>Orders</b>\n\nNone yet.\nAdd items to cart and checkout 🛍",
+            parse_mode="HTML",
+            reply_markup=ikb([[(tr(uid, 'cat_btn'), "menu_cat")], [(tr(uid, 'cart_btn'), "menu_cart")], [(tr(uid, 'back_btn'), "menu_back")]]))
+        return
+    head = "📦 <b>Мои заказы</b>\nСтатус и трек-номер всегда здесь 👇" if ru else "📦 <b>My orders</b>\nStatus and tracking are always here 👇"
+    bot.send_message(chat, head, parse_mode="HTML")
+    for oid, total, st, pre, proof, items, trk, mprice, ts in orders:
+        status = get_stat(uid, st)
+        when = time.strftime("%d.%m.%Y", time.localtime(ts)) if ts else ""
+        if pre:
+            line = f"{'🧵 Под заказ' if ru else '🧵 Custom'} <b>#{oid}</b> · {status}"
+        else:
+            line = f"📦 <b>#{oid}</b> · {total} ₽ · {status}"
+        if when:
+            line += f"\n📅 {when}"
+        if mprice:
+            line += f"\n💵 {'Цена менеджера' if ru else 'Manager price'}: <b>{mprice} ₽</b>"
+        if trk:
+            line += (f"\n🚚 Трек: <code>{esc(trk)}</code>\n<i>Нажмите на номер, чтобы скопировать</i>" if ru else
+                     f"\n🚚 Tracking: <code>{esc(trk)}</code>\n<i>Tap to copy</i>")
+        elif st == "ship":
+            line += "\n🚚 " + ("Трек появится здесь, когда менеджер его добавит" if ru else "Tracking will appear when the manager adds it")
+        if proof:
+            line += "\n📎 " + ("Чек прикреплён" if ru else "Receipt attached")
+        # короткий состав
+        brief = (items or "").strip().split("\n")
+        brief = brief[:4]
+        if brief:
+            line += "\n\n" + "\n".join(esc(x)[:80] for x in brief)
+            if len((items or "").split("\n")) > 4:
+                line += "\n…"
+        row_btns = []
+        if st in ("conf", "paid") and not proof:
+            row_btns.append((f"📎 {'Чек' if ru else 'Receipt'} #{oid}", f"send_proof:{oid}"))
+        if st in ("done", "ship") and not pre:
+            row_btns.append((f"🔄 {'Повторить' if ru else 'Reorder'} #{oid}", f"reorder:{oid}"))
+        row_btns.append((f"💬 {'По заказу' if ru else 'About'} #{oid}", f"ask_order:{oid}"))
+        kb = ikb([row_btns] if row_btns else [])
+        bot.send_message(chat, line, parse_mode="HTML", reply_markup=kb)
+    bot.send_message(chat, "—" if ru else "—", reply_markup=ikb([[(tr(uid, 'back_btn'), "menu_back")]]))
+
+
 def open_prof(chat, uid):
     lang = get_lang(uid)
+    ru = lang == 'ru'
     u = q("SELECT name,promo,ref_bonus FROM users WHERE id=?", (uid,))
     if not u:
         reg_name, promo, bonus = "—", None, 0
     else:
         reg_name, promo, bonus = u[0][0], u[0][1], u[0][2]
-    orders = q("SELECT id,total,status,preorder,payment_proof,items,track FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,))
-    text = f"👤 <b>{'Профиль' if lang=='ru' else 'Profile'}</b>\n"
-    text += f"{'Имя' if lang=='ru' else 'Name'}: {esc(reg_name)}\n"
-    # версию бота клиентам не показываем — только в админ-панели
-    if promo: text += f"{'Промокод' if lang=='ru' else 'Promo'}: {esc(promo)}\n"
-    if bonus: text += f"{'Бонусов' if lang=='ru' else 'Bonuses'}: {bonus}\n"
-    text += f"\n📦 <b>{'Заказы' if lang=='ru' else 'Orders'}:</b>\n"
-    if not orders:
-        text += "пока нет" if lang=='ru' else "none"
-        bot.send_message(chat, text, parse_mode="HTML", reply_markup=back_kb(uid))
-        return
-    lines = []
-    kb_rows = []
-    for i, tt, s, p, proof, items, trk in orders:
-        status = get_stat(uid, s)
-        line = f"#{i} — {'под заказ' if p else str(tt) + ' ₽'} — {status}"
-        if proof: line += " 📎"
-        if trk: line += f"\n    🚚 <code>{esc(trk)}</code>"
-        lines.append(line)
-        row_btns = []
-        if s in ("conf", "paid") and not proof:
-            row_btns.append((f"📎 Чек #{i}", f"send_proof:{i}"))
-        if s in ("done", "ship") and not p:
-            row_btns.append((f"🔄 Повторить #{i}", f"reorder:{i}"))
-        row_btns.append((f"💬 По заказу #{i}", f"ask_order:{i}"))
-        if row_btns:
-            kb_rows.append(row_btns)
-    text += "\n".join(lines)
-    kb_rows.append([(tr(uid, 'back_btn'), "menu_back")])
-    bot.send_message(chat, text, parse_mode="HTML", reply_markup=ikb(kb_rows))
+    n_orders = q("SELECT COUNT(*) FROM orders WHERE user_id=?", (uid,))[0][0]
+    text = f"👤 <b>{'Профиль' if ru else 'Profile'}</b>\n"
+    text += f"{'Имя' if ru else 'Name'}: {esc(reg_name)}\n"
+    text += f"{'Заказов' if ru else 'Orders'}: {n_orders}\n"
+    if promo:
+        text += f"{'Промокод' if ru else 'Promo'}: {esc(promo)}\n"
+    if bonus:
+        text += f"{'Бонусов за друзей' if ru else 'Referral bonuses'}: {bonus}\n"
+    text += "\n" + ("Выберите:" if ru else "Choose:")
+    kb = ikb([
+        [("📦 " + ("Мои заказы" if ru else "My orders"), "menu_orders")],
+        [("🎁 " + ("Друзья и скидки" if ru else "Friends & discounts"), "menu_ref")],
+        [("💼 " + ("Стать менеджером" if ru else "Become a manager"), "menu_job")],
+        [(tr(uid, 'back_btn'), "menu_back")],
+    ])
+    bot.send_message(chat, text, parse_mode="HTML", reply_markup=kb)
+
+
+def open_more(chat, uid):
+    """Всё, что не нужно каждый день: под заказ, поиск, избранное."""
+    lang = get_lang(uid)
+    ru = lang == 'ru'
+    text = ("ℹ️ <b>Ещё</b>\n\n"
+            "🧵 <b>Под заказ</b> — найдём вещь по фото\n"
+            "🔍 <b>Поиск</b> — по названию в каталоге\n"
+            "❤️ <b>Избранное</b> — сохранённые товары" if ru else
+            "ℹ️ <b>More</b>\n\n"
+            "🧵 <b>Custom order</b> — find by photo\n"
+            "🔍 <b>Search</b> — by name in catalog\n"
+            "❤️ <b>Favorites</b> — saved items")
+    kb = ikb([
+        [("🧵 " + ("Под заказ" if ru else "Custom order"), "menu_pre")],
+        [("🔍 " + ("Поиск" if ru else "Search"), "menu_search"), ("❤️ " + ("Избранное" if ru else "Favorites"), "menu_fav")],
+        [(tr(uid, 'back_btn'), "menu_back")],
+    ])
+    bot.send_message(chat, text, parse_mode="HTML", reply_markup=kb)
+
+
+def open_help(chat, uid):
+    """Поддержка, FAQ, отзывы, новости, документы — одним разделом."""
+    lang = get_lang(uid)
+    ru = lang == 'ru'
+    text = ("🆘 <b>Помощь</b>\n\n"
+            "Здесь ответы на вопросы, отзывы и документы магазина." if ru else
+            "🆘 <b>Help</b>\n\n"
+            "Answers, reviews and store documents.")
+    kb = ikb([
+        [("💬 " + ("Написать в поддержку" if ru else "Contact support"), "menu_sup")],
+        [("⭐ " + ("Отзывы" if ru else "Reviews"), "menu_rev"), ("📰 " + ("Новости" if ru else "News"), "menu_news")],
+        [("📜 " + ("Документы" if ru else "Documents"), "menu_terms")],
+        [(tr(uid, 'back_btn'), "menu_back")],
+    ])
+    bot.send_message(chat, text, parse_mode="HTML", reply_markup=kb)
 
 def open_news(chat, uid):
     lang = get_lang(uid)
@@ -1852,14 +1804,19 @@ def job_start(chat, uid):
 
 # Привязка кнопок: и нижних (текст), и инлайн (callback)
 ACTIONS = {
-    'cat': open_cat, 'cart': open_cart, 'pre': open_pre, 'prof': open_prof,
-    'rev': show_reviews, 'news': open_news, 'ref': open_ref, 'job': job_start,
+    'cat': open_cat, 'cart': open_cart, 'orders': open_orders, 'prof': open_prof,
+    'more': open_more, 'help': open_help,
+    'pre': open_pre, 'rev': show_reviews, 'news': open_news, 'ref': open_ref, 'job': job_start,
     'terms': open_docs, 'sup': open_sup, 'adm': open_adm, 'mgr': open_mgr,
     'fav': open_fav, 'search': open_search,
 }
-BTN_KEYS = {'cat_btn': 'cat', 'cart_btn': 'cart', 'pre_btn': 'pre', 'prof_btn': 'prof', 'rev_btn': 'rev',
-            'news_btn': 'news', 'ref_btn': 'ref', 'job_btn': 'job', 'terms_doc_btn': 'terms', 'sup_btn': 'sup', 'adm_btn': 'adm', 'mgr_btn': 'mgr',
-            'fav_btn': 'fav', 'search_btn': 'search'}
+BTN_KEYS = {
+    'cat_btn': 'cat', 'cart_btn': 'cart', 'orders_btn': 'orders', 'prof_btn': 'prof',
+    'more_btn': 'more', 'help_btn': 'help',
+    'pre_btn': 'pre', 'rev_btn': 'rev', 'news_btn': 'news', 'ref_btn': 'ref', 'job_btn': 'job',
+    'terms_doc_btn': 'terms', 'sup_btn': 'sup', 'adm_btn': 'adm', 'mgr_btn': 'mgr',
+    'fav_btn': 'fav', 'search_btn': 'search',
+}
 
 def norm(s):
     return re.sub(r'^[^\w]+', '', s or '').strip().lower().replace('\ufe0f', '')
@@ -1869,7 +1826,19 @@ for _lg in LANG.values():
     for _k, _a in BTN_KEYS.items():
         MENU_MAP[norm(_lg[_k])] = _a
 # запасные названия (старые кнопки)
-MENU_MAP.update({norm("Каталог одежды"): 'cat', norm("Условия и правила"): 'terms', norm("Terms & Conditions"): 'terms'})
+MENU_MAP.update({
+    norm("Каталог одежды"): 'cat', norm("Условия и правила"): 'terms', norm("Terms & Conditions"): 'terms',
+    # старые кнопки нижней клавиатуры (на случай, если у клиента ещё старое меню)
+    norm("Под заказ"): 'pre', norm("Custom Order"): 'pre',
+    norm("Отзывы"): 'rev', norm("Reviews"): 'rev',
+    norm("Новости"): 'news', norm("News"): 'news',
+    norm("Друзья и скидки"): 'ref', norm("Friends & Discounts"): 'ref',
+    norm("Стать менеджером"): 'job', norm("Become a Manager"): 'job',
+    norm("Документы"): 'terms', norm("Documents"): 'terms',
+    norm("Поддержка"): 'sup', norm("Support"): 'sup',
+    norm("Избранное"): 'fav', norm("Favorites"): 'fav',
+    norm("Поиск"): 'search', norm("Search"): 'search',
+})
 
 def admin_kb():
     hire = "🟢 Набор открыт" if setting("hiring") == "1" else "🔴 Набор закрыт"
